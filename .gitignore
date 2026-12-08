@@ -1,0 +1,17 @@
+/target/
+__pycache__/
+*.pyc
+*.pyo
+*.bin
+*.jsonl
+downloads/
+*.part
+.DS_Store
+Thumbs.db
+authkey*.bin
+daemon-rpc.json
+endpoint.json
+daemon.json
+peers.json
+typing.json
+digest-state.json
