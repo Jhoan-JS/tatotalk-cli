@@ -12,6 +12,7 @@
 | `getDialogs` / `history` 断连或用户全变 `unknown` | 服务端严审 `getDialogs#A0EE3B73` 6 字段、`msgs_ack` 须带 `Vector` ctor，且 `user` 切为标准 `0x2E13F4C3` | §2 |
 | `message.id` 全是 16 / `dialogs` 越界 4B | 真实序号在 `+0x0c`（`real_id`）；`dialogs` 按构造器切分而非硬推偏移 | §3 |
 | 响应乱码 / 过期盐 / ack 风暴 | 认全双 `GzipPacked` ctor；超时重握手取新盐；仅对主动 `updates` 回 `seq_no=0` 的 ack | §4 |
+| 本机时钟偏移导致握手超时 | 服务端回 `bad_msg_notification#A7EFF811`（16/17）常包在 `msg_container#73F1F8DC`，须自动校准 `time_offset` | §4 |
 | 历史导出截断 / 回读假成功 / 参数静默失效 | 统一按 `real_id > 基线` 精确回读、未知参数报错、按魔数定扩展名 | §6 |
 
 ---
@@ -74,6 +75,7 @@ TCP 连通（ESTABLISHED），但 `sock.recv()` 零字节直到 30s 超时；换
 - **`msg_id` 严格单调递增**：同一毫秒内连续发包须保证 `if mid <= self.msg_id: mid = self.msg_id + 4`（保持 `& ~3` 4 字节对齐）。
 - **超时必须重握手**：DC 超时期间可能换盐，直接重发会连续撞 `bad_server_salt`，须重握手取新盐后再发。
 - **ACK 仅确认服务端主动推送（防 ACK 风暴）**：非内容消息 `msgs_ack` 的 `seq_no` 必须为 `0`；且仅对服务端主动推送（如 `updates`）回 ack，**跳过 `rpc_result` / `rpc_error` / `msgs_ack` / `pong`**，防止双向互 ack 死循环。
+- **时钟偏移自校准与容器解包**：`handshake` 与 `invoke` 须先拆解 `msg_container#73F1F8DC`，遇 `bad_msg_notification#A7EFF811`（`error_code` 16/17）按服务端 `msg_id >> 32` 自动校准 `time_offset` 并重置 `msg_id`/`seq_no`/`session_id` 重试，避免本地时钟偏差导致握手失败。
 
 ---
 

@@ -148,6 +148,8 @@ pub const CTOR_NEW_SESSION_CREATED: u32 = 0x9EC20908;
 pub const CTOR_BAD_SERVER_SALT: u32 = 0xEDAB447B;
 pub const CTOR_MSGS_ACK: u32 = 0x62D6B459;
 pub const CTOR_VECTOR: u32 = 0x1CB5C415;
+pub const CTOR_BAD_MSG_NOTIFICATION: u32 = 0xA7EFF811;
+pub const CTOR_MSG_CONTAINER: u32 = 0x73F1F8DC;
 
 /// 构造合法的 `msgs_ack#62d6b459 msg_ids:Vector<long>`（必须带 Vector 构造器 0x1CB5C415）。
 /// 旧版漏写 Vector 构造器，2026-11-28 起服务端严审 TL 后收到畸形 ack 直接回未加密 -404 并断连，
@@ -175,11 +177,81 @@ pub struct PotatoConnection {
     pub session_id: u64,
     pub msg_id: i64,
     pub seq_no: i32,
+    pub time_offset: i64,
     stream: TcpStream,
     enc: crypto::Aes256Ctr,
     dec: crypto::Aes256Ctr,
     /// 服务端主动推送的 updates 包（invoke/poll 期间顺带收集，供上层解析 typing/上传状态）
     pub pending_updates: Vec<Vec<u8>>,
+}
+
+fn parse_bad_msg_notification(body: &[u8]) -> Option<(i64, i32, i32)> {
+    if body.len() < 20 {
+        return None;
+    }
+    let ctor = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+    if ctor != CTOR_BAD_MSG_NOTIFICATION {
+        return None;
+    }
+    let bad_msg_id = i64::from_le_bytes([
+        body[4], body[5], body[6], body[7], body[8], body[9], body[10], body[11],
+    ]);
+    let bad_msg_seqno = i32::from_le_bytes([body[12], body[13], body[14], body[15]]);
+    let error_code = i32::from_le_bytes([body[16], body[17], body[18], body[19]]);
+    Some((bad_msg_id, bad_msg_seqno, error_code))
+}
+
+fn calc_time_offset(server_msg_id: i64, local_now_sec: i64) -> i64 {
+    (server_msg_id >> 32) - local_now_sec
+}
+
+fn compute_msg_id(local_now_sec: i64, time_offset: i64, prev_msg_id: i64) -> i64 {
+    let adj = local_now_sec.saturating_add(time_offset).max(1);
+    let mut mid = (adj << 32) & !3;
+    if mid <= prev_msg_id {
+        mid = prev_msg_id + 4;
+    }
+    mid
+}
+
+fn unpack_msg_container(body: &[u8]) -> Option<Vec<(i64, Vec<u8>)>> {
+    if body.len() < 8 {
+        return None;
+    }
+    let ctor = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+    if ctor != CTOR_MSG_CONTAINER {
+        return None;
+    }
+    let count = u32::from_le_bytes([body[4], body[5], body[6], body[7]]) as usize;
+    if count > 256 {
+        return None;
+    }
+    let mut pos = 8usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos + 16 > body.len() {
+            return None;
+        }
+        let msg_id = i64::from_le_bytes([
+            body[pos],
+            body[pos + 1],
+            body[pos + 2],
+            body[pos + 3],
+            body[pos + 4],
+            body[pos + 5],
+            body[pos + 6],
+            body[pos + 7],
+        ]);
+        let _seqno = i32::from_le_bytes([body[pos + 8], body[pos + 9], body[pos + 10], body[pos + 11]]);
+        let len = u32::from_le_bytes([body[pos + 12], body[pos + 13], body[pos + 14], body[pos + 15]]) as usize;
+        pos += 16;
+        if pos.checked_add(len).map_or(true, |end| end > body.len()) {
+            return None;
+        }
+        out.push((msg_id, body[pos..pos + len].to_vec()));
+        pos += len;
+    }
+    Some(out)
 }
 
 fn debug_enabled() -> bool {
@@ -349,9 +421,6 @@ impl PotatoConnection {
         fill_random(&mut sess_bytes);
         let session_id = u64::from_le_bytes(sess_bytes);
 
-        let now_sec = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        let msg_id = ((now_sec as i64) << 32) & !3;
-
         let mut conn = PotatoConnection {
             host: host.to_string(),
             port,
@@ -360,8 +429,9 @@ impl PotatoConnection {
             key_id,
             server_salt: DEFAULT_SALT,
             session_id,
-            msg_id,
+            msg_id: 0,
             seq_no: 0,
+            time_offset: 0,
             stream,
             enc,
             dec,
@@ -424,7 +494,7 @@ impl PotatoConnection {
         fill_random(&mut sess_bytes);
         self.session_id = u64::from_le_bytes(sess_bytes);
         let now_sec = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        self.msg_id = (((now_sec as i64) << 32) & !3) + 262144;
+        self.msg_id = (((now_sec as i64).saturating_add(self.time_offset).max(1) << 32) & !3) + 262144;
         self.seq_no = 0;
         self.server_salt = DEFAULT_SALT;
         self.stream = stream;
@@ -439,33 +509,72 @@ impl PotatoConnection {
         ping_payload.extend_from_slice(&CTOR_PING.to_le_bytes());
         ping_payload.extend_from_slice(&0x12345678u64.to_le_bytes());
 
+        let mut last_ctor: Option<u32> = None;
+        let mut last_err: Option<String> = None;
+
         for _ in 0..10 {
             let _mid = self.send_raw(&ping_payload)?;
             let (rmid, body) = match self.recv_raw() {
                 Ok(res) => res,
-                Err(_) => continue,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
             };
-            if body.len() < 4 { continue; }
-            let ctor = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-            if ctor == CTOR_PONG {
-                return Ok(());
-            }
-            if ctor == CTOR_NEW_SESSION_CREATED && body.len() >= 28 {
-                let salt = u64::from_le_bytes([body[20], body[21], body[22], body[23], body[24], body[25], body[26], body[27]]);
-                self.server_salt = salt;
-                // 回复 msgs_ack（确认服务端发来的 rmid）
-                let ack = build_msgs_ack(rmid);
-                self.send_raw_seq(&ack, Some(0)).ok();
-                continue;
-            }
-            if ctor == CTOR_BAD_SERVER_SALT && body.len() >= 28 {
-                let salt = u64::from_le_bytes([body[20], body[21], body[22], body[23], body[24], body[25], body[26], body[27]]);
-                self.server_salt = salt;
-                continue; // 采用新 salt 重试
+            let items = unpack_msg_container(&body).unwrap_or_else(|| vec![(rmid, body)]);
+            for (item_mid, item_body) in items {
+                if item_body.len() < 4 {
+                    continue;
+                }
+                let ctor = u32::from_le_bytes([item_body[0], item_body[1], item_body[2], item_body[3]]);
+                last_ctor = Some(ctor);
+                if ctor == CTOR_PONG {
+                    return Ok(());
+                }
+                if ctor == CTOR_NEW_SESSION_CREATED && item_body.len() >= 28 {
+                    let salt = u64::from_le_bytes([
+                        item_body[20], item_body[21], item_body[22], item_body[23],
+                        item_body[24], item_body[25], item_body[26], item_body[27],
+                    ]);
+                    self.server_salt = salt;
+                    let ack = build_msgs_ack(item_mid);
+                    self.send_raw_seq(&ack, Some(0)).ok();
+                    continue;
+                }
+                if ctor == CTOR_BAD_SERVER_SALT && item_body.len() >= 28 {
+                    let salt = u64::from_le_bytes([
+                        item_body[20], item_body[21], item_body[22], item_body[23],
+                        item_body[24], item_body[25], item_body[26], item_body[27],
+                    ]);
+                    self.server_salt = salt;
+                    continue;
+                }
+                if let Some((_bad_id, _bad_seq, err_code)) = parse_bad_msg_notification(&item_body) {
+                    if err_code == 16 || err_code == 17 {
+                        let local_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+                        self.time_offset = calc_time_offset(item_mid, local_now);
+                        self.msg_id = 0;
+                        self.seq_no = 0;
+                        let mut sess_bytes = [0u8; 8];
+                        fill_random(&mut sess_bytes);
+                        self.session_id = u64::from_le_bytes(sess_bytes);
+                    } else if err_code == 32 || err_code == 33 {
+                        self.seq_no = 0;
+                        let mut sess_bytes = [0u8; 8];
+                        fill_random(&mut sess_bytes);
+                        self.session_id = u64::from_le_bytes(sess_bytes);
+                    }
+                }
             }
         }
 
-        Err(format!("握手未在规定轮数内完成, salt=0x{:016X}", self.server_salt))
+        Err(format!(
+            "握手未在规定轮数内完成, salt=0x{:016X}, time_offset={}s, last_ctor={}, last_err={}",
+            self.server_salt,
+            self.time_offset,
+            last_ctor.map(|c| format!("0x{:08X}", c)).unwrap_or_else(|| "none".to_string()),
+            last_err.as_deref().unwrap_or("none")
+        ))
     }
 
     pub fn send_raw(&mut self, payload: &[u8]) -> Result<i64, String> {
@@ -475,11 +584,8 @@ impl PotatoConnection {
     /// `seq_override = Some(0)` 用于**非内容消息**（msgs_ack 等）：
     /// MTProto 规范要求非内容消息 seq_no = 0；以前 ack 也走递增奇数，属违规报文。
     pub fn send_raw_seq(&mut self, payload: &[u8], seq_override: Option<u32>) -> Result<i64, String> {
-        let now_sec = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        let mut mid = ((now_sec as i64) << 32) & !3;
-        if mid <= self.msg_id {
-            mid = self.msg_id + 4;
-        }
+        let now_sec = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let mid = compute_msg_id(now_sec, self.time_offset, self.msg_id);
         self.msg_id = mid;
 
         let seq = match seq_override {
@@ -663,80 +769,106 @@ impl PotatoConnection {
                     continue;
                 }
             };
-            if body.len() < 4 { continue; }
-            let ctor = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-            // 2026-11-18 修：以前只对 new_session_created 回 ack，普通 update / pong 之外
-            // 一律不回 → 服务端认为没收到、反复重推（表现为「收到 N 个包」与莫名延迟）。
-            // 规范要求除 msgs_ack / pong 之外都要确认。
-            // 只确认**服务端主动发起**的消息（updates 之类）。
-            // rpc_result 是对本地请求的直接响应，按 MTProto 规范不需要确认；
-            // 而且如果服务端也回 ack，就会形成 ack 互相确认的循环（ack 风暴）。
-            if ctor != CTOR_MSGS_ACK && ctor != CTOR_PONG && ctor != CTOR_RPC_RESULT
-                && ctor != CTOR_RPC_ERROR
-            {
-                let ack = build_msgs_ack(rmid);
-                self.send_raw_seq(&ack, Some(0)).ok();
-                // 2026-11-19：服务端主动推的 updates 以前直接丢弃，现在收集起来
-                // 供上层解析「正在输入 / 正在上传文件」等实时状态（见 poll_updates）。
-                self.pending_updates.push(body.clone());
-            }
-            if seen_ctors.len() < 20 && !seen_ctors.contains(&ctor) {
-                seen_ctors.push(ctor);
-            }
-            if ctor == CTOR_RPC_RESULT && body.len() >= 12 {
-                let req_mid = i64::from_le_bytes([body[4], body[5], body[6], body[7], body[8], body[9], body[10], body[11]]);
-                if req_mid == sent_mid {
-                    let inner = &body[12..];
+            let items = unpack_msg_container(&body).unwrap_or_else(|| vec![(rmid, body)]);
+            for (item_mid, item_body) in items {
+                if item_body.len() < 4 { continue; }
+                let ctor = u32::from_le_bytes([item_body[0], item_body[1], item_body[2], item_body[3]]);
+                // 2026-11-18 修：以前只对 new_session_created 回 ack，普通 update / pong 之外
+                // 一律不回 → 服务端认为没收到、反复重推（表现为「收到 N 个包」与莫名延迟）。
+                // 规范要求除 msgs_ack / pong 之外都要确认。
+                // 只确认**服务端主动发起**的消息（updates 之类）。
+                // rpc_result 是对本地请求的直接响应，按 MTProto 规范不需要确认；
+                // 而且如果服务端也回 ack，就会形成 ack 互相确认的循环（ack 风暴）。
+                if ctor != CTOR_MSGS_ACK
+                    && ctor != CTOR_PONG
+                    && ctor != CTOR_RPC_RESULT
+                    && ctor != CTOR_RPC_ERROR
+                    && ctor != CTOR_BAD_MSG_NOTIFICATION
+                    && ctor != CTOR_BAD_SERVER_SALT
+                {
+                    let ack = build_msgs_ack(item_mid);
+                    self.send_raw_seq(&ack, Some(0)).ok();
+                    // 2026-11-19：服务端主动推的 updates 以前直接丢弃，现在收集起来
+                    // 供上层解析「正在输入 / 正在上传文件」等实时状态（见 poll_updates）。
+                    self.pending_updates.push(item_body.clone());
+                }
+                if seen_ctors.len() < 20 && !seen_ctors.contains(&ctor) {
+                    seen_ctors.push(ctor);
+                }
+                if ctor == CTOR_RPC_RESULT && item_body.len() >= 12 {
+                    let req_mid = i64::from_le_bytes([
+                        item_body[4], item_body[5], item_body[6], item_body[7],
+                        item_body[8], item_body[9], item_body[10], item_body[11],
+                    ]);
+                    if req_mid == sent_mid {
+                        let inner = &item_body[12..];
 
-                    // ① 先处理 gzip 压缩包装
-                    let payload: Vec<u8> = if inner.len() >= 4 {
-                        let ic = u32::from_le_bytes([inner[0], inner[1], inner[2], inner[3]]);
-                        if ic == CTOR_GZIP_PACKED || ic == CTOR_GZIP_PACKED_ALT {
-                            let mut r = TLReader::new(&inner[4..]);
-                            let gz_bytes = r.bytes().map_err(|e| e.to_string())?;
-                            use flate2::read::GzDecoder;
-                            let mut decoder = GzDecoder::new(&gz_bytes[..]);
-                            let mut decompressed = Vec::new();
-                            decoder.read_to_end(&mut decompressed)
-                                .map_err(|e| format!("gzip 解压失败: {}", e))?;
-                            decompressed
+                        // ① 先处理 gzip 压缩包装
+                        let payload: Vec<u8> = if inner.len() >= 4 {
+                            let ic = u32::from_le_bytes([inner[0], inner[1], inner[2], inner[3]]);
+                            if ic == CTOR_GZIP_PACKED || ic == CTOR_GZIP_PACKED_ALT {
+                                let mut r = TLReader::new(&inner[4..]);
+                                let gz_bytes = r.bytes().map_err(|e| e.to_string())?;
+                                use flate2::read::GzDecoder;
+                                let mut decoder = GzDecoder::new(&gz_bytes[..]);
+                                let mut decompressed = Vec::new();
+                                decoder.read_to_end(&mut decompressed)
+                                    .map_err(|e| format!("gzip 解压失败: {}", e))?;
+                                decompressed
+                            } else {
+                                inner.to_vec()
+                            }
                         } else {
                             inner.to_vec()
-                        }
-                    } else {
-                        inner.to_vec()
-                    };
+                        };
 
-                    // ② 关键：rpc_result 的载荷本身可能就是 rpc_error#2144CA19。
-                    //    以前这里直接 return Ok(...)，导致 delete 之类把「服务器拒绝」
-                    //    当成「操作成功」向用户汇报（2026-11-13 实测踩到）。
-                    if payload.len() >= 8 {
-                        let pc = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                        if pc == CTOR_RPC_ERROR {
-                            let code = i32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                            // 2026-11-19 修：message 是 TL string（带长度前缀），
-                            // 以前直接 lossy 整段，开头多一个长度字节。
-                            let msg = crate::types::rpc_error_message(&payload);
-                            return Err(format!("RPC 错误 {}: {}", code, msg));
+                        // ② 关键：rpc_result 的载荷本身可能就是 rpc_error#2144CA19。
+                        //    以前这里直接 return Ok(...)，导致 delete 之类把「服务器拒绝」
+                        //    当成「操作成功」向用户汇报（2026-11-13 实测踩到）。
+                        if payload.len() >= 8 {
+                            let pc = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                            if pc == CTOR_RPC_ERROR {
+                                let code = i32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                                // 2026-11-19 修：message 是 TL string（带长度前缀），
+                                // 以前直接 lossy 整段，开头多一个长度字节。
+                                let msg = crate::types::rpc_error_message(&payload);
+                                return Err(format!("RPC 错误 {}: {}", code, msg));
+                            }
+                        }
+
+                        return Ok(payload);
+                    }
+                } else if ctor == CTOR_RPC_ERROR {
+                    let code = i32::from_le_bytes([item_body[4], item_body[5], item_body[6], item_body[7]]);
+                    let msg = crate::types::rpc_error_message(&item_body);
+                    return Err(format!("RPC 错误 {}: {}", code, msg));
+                } else if ctor == CTOR_NEW_SESSION_CREATED && item_body.len() >= 28 {
+                    let salt = u64::from_le_bytes([
+                        item_body[20], item_body[21], item_body[22], item_body[23],
+                        item_body[24], item_body[25], item_body[26], item_body[27],
+                    ]);
+                    self.server_salt = salt;
+                } else if ctor == CTOR_BAD_SERVER_SALT && item_body.len() >= 28 {
+                    let salt = u64::from_le_bytes([
+                        item_body[20], item_body[21], item_body[22], item_body[23],
+                        item_body[24], item_body[25], item_body[26], item_body[27],
+                    ]);
+                    self.server_salt = salt;
+                    // 2026-11-19 修：重发后服务端回的是**新 msg_id** 的 rpc_result，
+                    // 以前 sent_mid 不更新 → 永远匹配不上 → 明明有响应还等满 25 秒超时。
+                    if let Ok(nm) = self.send_raw(payload) {
+                        sent_mid = nm;
+                    }
+                } else if let Some((_bad_id, _bad_seq, err_code)) = parse_bad_msg_notification(&item_body) {
+                    if err_code == 16 || err_code == 17 {
+                        let local_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+                        self.time_offset = calc_time_offset(item_mid, local_now);
+                        self.msg_id = 0;
+                        self.seq_no = self.seq_no.saturating_sub(1);
+                        if let Ok(nm) = self.send_raw(payload) {
+                            sent_mid = nm;
                         }
                     }
-
-                    return Ok(payload);
-                }
-            } else if ctor == CTOR_RPC_ERROR {
-                let code = i32::from_le_bytes([body[4], body[5], body[6], body[7]]);
-                let msg = crate::types::rpc_error_message(&body);
-                return Err(format!("RPC 错误 {}: {}", code, msg));
-            } else if ctor == CTOR_NEW_SESSION_CREATED && body.len() >= 28 {
-                let salt = u64::from_le_bytes([body[20], body[21], body[22], body[23], body[24], body[25], body[26], body[27]]);
-                self.server_salt = salt;
-            } else if ctor == CTOR_BAD_SERVER_SALT && body.len() >= 28 {
-                let salt = u64::from_le_bytes([body[20], body[21], body[22], body[23], body[24], body[25], body[26], body[27]]);
-                self.server_salt = salt;
-                // 2026-11-19 修：重发后服务端回的是**新 msg_id** 的 rpc_result，
-                // 以前 sent_mid 不更新 → 永远匹配不上 → 明明有响应还等满 25 秒超时。
-                if let Ok(nm) = self.send_raw(payload) {
-                    sent_mid = nm;
                 }
             }
         }
@@ -919,5 +1051,67 @@ mod tests {
         assert_eq!(v.first().unwrap(), "13.248.181.102:20334");
         assert_eq!(v.iter().filter(|e| *e == "13.248.181.102:20334").count(), 1);
         assert!(v.contains(&"13.248.205.64:20334".to_string()));
+    }
+
+    #[test]
+    fn parse_bad_msg_notification_decodes_error_16() {
+        let raw: [u8; 20] = [
+            0x11, 0xf8, 0xef, 0xa7, // ctor 0xA7EFF811
+            0x00, 0x00, 0x00, 0x00, 0x5f, 0x5b, 0x1f, 0x6b, // bad_msg_id
+            0x01, 0x00, 0x00, 0x00, // bad_msg_seqno = 1
+            0x10, 0x00, 0x00, 0x00, // error_code = 16
+        ];
+        let parsed = parse_bad_msg_notification(&raw).expect("should parse");
+        assert_eq!(parsed.1, 1);
+        assert_eq!(parsed.2, 16);
+        assert_eq!(parsed.0 >> 32, 0x6b1f5b5f);
+        assert!(parse_bad_msg_notification(&raw[..19]).is_none());
+    }
+
+    #[test]
+    fn calc_time_offset_and_compute_msg_id_handle_skew() {
+        let local_now: i64 = 1_797_217_119;
+        let server_mid: i64 = 1_797_217_192i64 << 32;
+        let off = calc_time_offset(server_mid, local_now);
+        assert_eq!(off, 73);
+        let m1 = compute_msg_id(local_now, off, 0);
+        assert_eq!(m1 >> 32, 1_797_217_192);
+        assert_eq!(m1 & 3, 0);
+        let m2 = compute_msg_id(local_now, off, m1);
+        assert_eq!(m2, m1 + 4);
+
+        let neg_off = calc_time_offset(1_797_217_000i64 << 32, local_now);
+        assert_eq!(neg_off, -119);
+        let m3 = compute_msg_id(local_now, neg_off, 0);
+        assert_eq!(m3 >> 32, 1_797_217_000);
+    }
+
+    #[test]
+    fn unpack_msg_container_extracts_nested_messages() {
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&CTOR_MSG_CONTAINER.to_le_bytes());
+        pkt.extend_from_slice(&2u32.to_le_bytes());
+        // item 1: pong (12 bytes)
+        pkt.extend_from_slice(&(100i64 << 32).to_le_bytes());
+        pkt.extend_from_slice(&1i32.to_le_bytes());
+        pkt.extend_from_slice(&12u32.to_le_bytes());
+        pkt.extend_from_slice(&CTOR_PONG.to_le_bytes());
+        pkt.extend_from_slice(&0x12345678u64.to_le_bytes());
+        // item 2: bad_msg_notification (20 bytes)
+        pkt.extend_from_slice(&(200i64 << 32).to_le_bytes());
+        pkt.extend_from_slice(&3i32.to_le_bytes());
+        pkt.extend_from_slice(&20u32.to_le_bytes());
+        pkt.extend_from_slice(&CTOR_BAD_MSG_NOTIFICATION.to_le_bytes());
+        pkt.extend_from_slice(&0i64.to_le_bytes());
+        pkt.extend_from_slice(&1i32.to_le_bytes());
+        pkt.extend_from_slice(&16i32.to_le_bytes());
+
+        let items = unpack_msg_container(&pkt).expect("container should unpack");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].0, 100i64 << 32);
+        assert_eq!(items[0].1.len(), 12);
+        assert_eq!(items[1].0, 200i64 << 32);
+        assert_eq!(items[1].1.len(), 20);
+        assert!(unpack_msg_container(&items[0].1).is_none());
     }
 }
