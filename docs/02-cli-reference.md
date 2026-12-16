@@ -16,7 +16,11 @@ tatotalk [global options] <subcommand> [args...]
   - `--dc <host:port>`: DC endpoint to connect to (used when a file lives on another DC).
   - `--tz <±HH:MM>`: display time zone. Default `+08:00` (for example `--tz +00:00`, `--tz -05:00`).
 - **State directory:** set with `TATOTALK_HOME` (or `POTATO_CLI_HOME`). If unset, Windows uses `%APPDATA%\tatotalk-cli` and Unix uses `$XDG_DATA_HOME/tatotalk-cli` or `~/.local/share/tatotalk-cli`.
-- **AuthKey setup:** log in with the Tato Talk or Potato Desktop client first. `python scripts/extract-authkey.py` lists candidates and does not write anything. Save one with `--save`, `--save --index N` (1-based), or `--save --key-id 0x...`. `--save-all` writes every candidate. The desktop process often holds several keys; a `-404` or `401 SESSION_REVOKED` means try the next one, on that key's DC. See [04 · Pitfalls §7](04-pitfalls.md).
+- **AuthKey setup:** extract on Windows (process memory scan), then reuse the same 256-byte `authkey.bin` on Linux/macOS. The Windows PC does not need to stay running. `python scripts/extract-authkey.py` lists candidates and does not write anything. Save one with `--save`, `--save --index N` (1-based), or `--save --key-id 0x...`. `--save-all` writes every candidate. The desktop process often holds several keys; a `-404` or `401 SESSION_REVOKED` means try the next one, on that key's DC. See [04 · Pitfalls §7](04-pitfalls.md).
+- **Where `authkey.bin` is loaded from** (first existing 256-byte file wins):
+  1. `$TATOTALK_HOME/authkey.bin` or `$POTATO_CLI_HOME/authkey.bin`
+  2. Windows: `%APPDATA%\tatotalk-cli\authkey.bin` · Linux/macOS: `$XDG_DATA_HOME/tatotalk-cli/authkey.bin` else `~/.local/share/tatotalk-cli/authkey.bin`
+  3. Windows only: `%LOCALAPPDATA%\tatotalk-lab\authkey.bin` (legacy fallback)
 - **Debug:** `TATOTALK_DEBUG=1` prints TCP connect, obfuscated2, handshake ping/pong, and frame reads on stderr. `TATOTALK_EXPECT_KEY_ID` aborts when the loaded key id does not match.
 
 ---
