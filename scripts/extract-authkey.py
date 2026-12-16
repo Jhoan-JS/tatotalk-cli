@@ -32,6 +32,12 @@ def authkey_cache_path(override_out: Optional[str] = None) -> Path:
     home = os.environ.get("TATOTALK_HOME", "").strip()
     if home:
         return Path(home) / "authkey.bin"
+    # Prefer LocalAppData/tatotalk-lab if that is where the CLI looks
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        lab = Path(local) / "tatotalk-lab" / "authkey.bin"
+        if lab.parent.exists() or True:
+            return lab
     base = os.environ.get("APPDATA") or str(Path.home())
     return Path(base) / "tatotalk-cli" / "authkey.bin"
 
@@ -55,11 +61,27 @@ def calc_key_id(key: bytes) -> int:
     return struct.unpack("<Q", hashlib.sha1(key).digest()[12:20])[0]
 
 
+def parse_key_id(s: str) -> int:
+    """Accept 0xABC..., ABC... or decimal."""
+    t = s.strip().lower()
+    if t.startswith("0x"):
+        return int(t, 16)
+    # pure hex without 0x (16 hex digits typical)
+    if all(c in "0123456789abcdef" for c in t) and len(t) >= 8:
+        return int(t, 16)
+    return int(t, 0)
+
+
 def is_cli_binary(exe_path: str) -> bool:
     low = exe_path.lower().replace("/", "\\")
     return any(
         marker in low
-        for marker in ("tatotalk-cli", "potato-cli", "\\bin\\potato.exe", "\\bin\\tatotalk.exe")
+        for marker in (
+            "tatotalk-cli",
+            "potato-cli",
+            "\\bin\\potato.exe",
+            "\\bin\\tatotalk.exe",
+        )
     )
 
 
@@ -70,7 +92,7 @@ def find_target_pids(proc_filter: str) -> List[Tuple[str, int]]:
         ps_cmd = (
             "Get-CimInstance Win32_Process | "
             "Where-Object { $_.Name -in @('Tatotalk.exe','Potato.exe') } | "
-            "ForEach-Object { \"$($_.Name)|$($_.ProcessId)|$($_.ExecutablePath)\" }"
+            'ForEach-Object { "$($_.Name)|$($_.ProcessId)|$($_.ExecutablePath)" }'
         )
         out = subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps_cmd],
@@ -114,7 +136,7 @@ class MEMORY_BASIC_INFORMATION(ctypes.Structure):
 
 def scan_process_authkeys(
     pid: int,
-    max_results: int = 4,
+    max_results: int = 8,
     known_kid: Optional[bytes] = None,
 ) -> List[Tuple[bytes, int, float, int]]:
     if os.name != "nt":
@@ -141,9 +163,13 @@ def scan_process_authkeys(
     ]
     k32.ReadProcessMemory.restype = wt.BOOL
 
-    h = k32.OpenProcess(0x0410, False, pid)  # PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+    h = k32.OpenProcess(
+        0x0410, False, pid
+    )  # PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
     if not h:
-        raise RuntimeError(f"OpenProcess(pid={pid}) failed: winerr={ctypes.get_last_error()}")
+        raise RuntimeError(
+            f"OpenProcess(pid={pid}) failed: winerr={ctypes.get_last_error()}"
+        )
 
     hits: Dict[int, Tuple[bytes, int, float, int]] = {}
     regions: List[Tuple[int, bytes]] = []
@@ -153,7 +179,9 @@ def scan_process_authkeys(
         got = ctypes.c_size_t()
         max_user_addr = 0x7FFFFFFFFFFF if struct.calcsize("P") == 8 else 0x7FFFFFFF
         while addr < max_user_addr:
-            ret = k32.VirtualQueryEx(h, ctypes.c_void_p(addr), ctypes.byref(mbi), ctypes.sizeof(mbi))
+            ret = k32.VirtualQueryEx(
+                h, ctypes.c_void_p(addr), ctypes.byref(mbi), ctypes.sizeof(mbi)
+            )
             if not ret:
                 break
             base = int(mbi.BaseAddress or 0)
@@ -162,10 +190,17 @@ def scan_process_authkeys(
                 break
             addr = base + size
             # Only scan committed MEM_PRIVATE (0x20000) PAGE_READWRITE (0x04) heap regions <= 16MB
-            if mbi.State != 0x1000 or mbi.Type != 0x20000 or mbi.Protect != 0x04 or size > (16 << 20):
+            if (
+                mbi.State != 0x1000
+                or mbi.Type != 0x20000
+                or mbi.Protect != 0x04
+                or size > (16 << 20)
+            ):
                 continue
             buf = ctypes.create_string_buffer(size)
-            if not k32.ReadProcessMemory(h, ctypes.c_void_p(base), buf, size, ctypes.byref(got)):
+            if not k32.ReadProcessMemory(
+                h, ctypes.c_void_p(base), buf, size, ctypes.byref(got)
+            ):
                 continue
             blob = buf.raw[: got.value]
             if len(blob) < AUTH_KEY_LEN + 16:
@@ -207,7 +242,10 @@ def scan_process_authkeys(
                     continue
                 cand = blob[off : off + AUTH_KEY_LEN]
                 kid_bytes = sha1(cand).digest()[12:20]
-                if blob[off - 8 : off] == kid_bytes or blob[off + AUTH_KEY_LEN : off + AUTH_KEY_LEN + 8] == kid_bytes:
+                if (
+                    blob[off - 8 : off] == kid_bytes
+                    or blob[off + AUTH_KEY_LEN : off + AUTH_KEY_LEN + 8] == kid_bytes
+                ):
                     ent = shannon_entropy(cand)
                     if ent >= MIN_SHANNON_ENTROPY:
                         kid_u64 = struct.unpack("<Q", kid_bytes)[0]
@@ -238,11 +276,41 @@ def save_authkey(key: bytes, path: Path) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Read-only AuthKey extractor for Tatotalk.exe / Potato.exe")
-    ap.add_argument("--process", default="auto", choices=["auto", "Tatotalk.exe", "Potato.exe"])
+    ap = argparse.ArgumentParser(
+        description="Read-only AuthKey extractor for Tatotalk.exe / Potato.exe"
+    )
+    ap.add_argument(
+        "--process",
+        default="auto",
+        choices=["auto", "Tatotalk.exe", "Potato.exe"],
+    )
     ap.add_argument("--out", default=None, help="Custom output path for authkey.bin")
-    ap.add_argument("--save", action="store_true", help="Write discovered key to authkey.bin (default: dry-run)")
-    ap.add_argument("--dry-run", action="store_true", help="Inspect only without touching authkey.bin (default)")
+    ap.add_argument(
+        "--save",
+        action="store_true",
+        help="Write discovered key to authkey.bin (default: dry-run)",
+    )
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Inspect only without touching authkey.bin (default)",
+    )
+    ap.add_argument(
+        "--key-id",
+        default=None,
+        help="Select candidate by key_id (hex, e.g. 0xAFFA1B8BC60F76E3)",
+    )
+    ap.add_argument(
+        "--index",
+        type=int,
+        default=None,
+        help="Select candidate by 1-based index from the listed results (e.g. 2 or 3)",
+    )
+    ap.add_argument(
+        "--save-all",
+        action="store_true",
+        help="Save every candidate as authkey-<key_id>.bin next to the main path",
+    )
     args = ap.parse_args()
 
     cache_p = authkey_cache_path(args.out)
@@ -253,7 +321,9 @@ def main() -> int:
         if len(raw) == AUTH_KEY_LEN:
             cached_id = calc_key_id(raw)
             known_kid = struct.pack("<Q", cached_id)
-            print(f"cached authkey.bin: present (key_id=0x{cached_id:016X})", flush=True)
+            print(
+                f"cached authkey.bin: present (key_id=0x{cached_id:016X})", flush=True
+            )
         else:
             print(f"cached authkey.bin: invalid len={len(raw)}", flush=True)
     else:
@@ -264,28 +334,96 @@ def main() -> int:
         print(f"no running process found for --process={args.process}", file=sys.stderr)
         return 1
 
+    # Do NOT bias the scan toward the cached key when the user explicitly asks
+    # for another key_id / index / save-all — otherwise we may early-return
+    # with only the cached one.
+    scan_known = known_kid
+    if args.key_id or args.index is not None or args.save_all:
+        scan_known = None
+
     all_hits: List[Tuple[str, int, bytes, int, float, int]] = []
     for pname, pid in pids:
         try:
-            hits = scan_process_authkeys(pid, known_kid=known_kid)
-            print(f"process {pname} (pid={pid}): found {len(hits)} self-consistent AuthKey candidate(s)", flush=True)
-            for key_b, kid, ent, vaddr in hits:
+            hits = scan_process_authkeys(pid, known_kid=scan_known)
+            print(
+                f"process {pname} (pid={pid}): found {len(hits)} self-consistent AuthKey candidate(s)",
+                flush=True,
+            )
+            for i, (key_b, kid, ent, vaddr) in enumerate(hits, start=1):
                 match_note = " == cached" if cached_id == kid else ""
-                print(f"  - key_id=0x{kid:016X} entropy={ent:.3f} addr=0x{vaddr:X}{match_note}")
+                print(
+                    f"  [{i}] key_id=0x{kid:016X} entropy={ent:.3f} addr=0x{vaddr:X}{match_note}"
+                )
                 all_hits.append((pname, pid, key_b, kid, ent, vaddr))
         except Exception as exc:
             print(f"process {pname} (pid={pid}): scan error: {exc}", file=sys.stderr)
 
     if not all_hits:
-        print("no AuthKey candidate matched self-consistent SHA1+entropy pattern", file=sys.stderr)
+        print(
+            "no AuthKey candidate matched self-consistent SHA1+entropy pattern",
+            file=sys.stderr,
+        )
         return 2
 
+    # Deduplicate by key_id preserving order
+    seen = set()
+    unique_hits: List[Tuple[str, int, bytes, int, float, int]] = []
+    for h in all_hits:
+        if h[3] in seen:
+            continue
+        seen.add(h[3])
+        unique_hits.append(h)
+    all_hits = unique_hits
+
+    if args.save_all:
+        for h in all_hits:
+            out = cache_p.with_name(f"authkey-{h[3]:016X}.bin")
+            save_authkey(h[2], out)
+            print(f"saved {out.name} (key_id=0x{h[3]:016X}) from {h[0]} pid={h[1]}")
+        # Also refresh main authkey.bin with the first one unless --key-id/--index given
+        if not args.key_id and args.index is None:
+            save_authkey(all_hits[0][2], cache_p)
+            print(f"also set main authkey.bin -> key_id=0x{all_hits[0][3]:016X}")
+        # fall through if user also passed --key-id / --index / --save
+
     if args.save and not args.dry_run:
-        chosen = next((h for h in all_hits if h[3] == cached_id), all_hits[0])
+        chosen = None
+
+        if args.key_id:
+            want = parse_key_id(args.key_id)
+            chosen = next((h for h in all_hits if h[3] == want), None)
+            if chosen is None:
+                print(
+                    f"error: key_id 0x{want:016X} not found among candidates",
+                    file=sys.stderr,
+                )
+                print("available:", file=sys.stderr)
+                for i, h in enumerate(all_hits, start=1):
+                    print(f"  [{i}] 0x{h[3]:016X}", file=sys.stderr)
+                return 3
+
+        elif args.index is not None:
+            if args.index < 1 or args.index > len(all_hits):
+                print(
+                    f"error: --index {args.index} out of range (1..{len(all_hits)})",
+                    file=sys.stderr,
+                )
+                return 3
+            chosen = all_hits[args.index - 1]
+
+        else:
+            # Prefer cached key if still present, otherwise first candidate
+            chosen = next((h for h in all_hits if h[3] == cached_id), all_hits[0])
+
         save_authkey(chosen[2], cache_p)
-        print(f"saved authkey.bin from {chosen[0]} (pid={chosen[1]}, key_id=0x{chosen[3]:016X}) -> {cache_p}")
-    else:
-        print("dry-run complete: authkey.bin untouched (pass --save to update)")
+        print(
+            f"saved authkey.bin from {chosen[0]} (pid={chosen[1]}, key_id=0x{chosen[3]:016X}) -> {cache_p}"
+        )
+    elif not args.save_all:
+        print(
+            "dry-run complete: authkey.bin untouched (pass --save / --save-all to update)"
+        )
+
     return 0
 
 

@@ -115,8 +115,7 @@ fn load_last_good_endpoint() -> Option<String> {
 
 fn save_last_good_endpoint(ep: &str) {
     let Some(p) = endpoint_state_path() else { return };
-    let _ = std::fs::write(p, format!("{{\"endpoint\":\"{}\"}}
-", ep));
+    let _ = std::fs::write(p, format!("{{\"endpoint\":\"{}\"}}\n", ep));
 }
 
 /// netstat 探测 GUI 正用的端点（隐藏窗口）。
@@ -265,7 +264,7 @@ impl PotatoConnection {
         Self::new_at(proxy, timeout_secs, None)
     }
 
-    /// 允许指定端点：`endpoint = Some("99.83.238.191:20335")`。
+    /// 允许指定端点`endpoint = Some("99.83.238.191:20335")`。
     /// 用途：把文件从别的 DC 拉回来时必须连到**那个 DC**，
     /// 否则服务端对 upload.getFile 静默不回包。
     pub fn new_at(
@@ -357,6 +356,12 @@ impl PotatoConnection {
         if key_id == 0 {
             return Err("AuthKey 无效：计算得到的 key_id 为 0".to_string());
         }
+        if debug_enabled() {
+            eprintln!(
+                "[auth] AuthKey cargada, key_id=0x{:016X}",
+                key_id
+            );
+        }
         if let Ok(expect_hex) = std::env::var("TATOTALK_EXPECT_KEY_ID") {
             let trimmed = expect_hex.trim().trim_start_matches("0x").trim_start_matches("0X");
             if !trimmed.is_empty() {
@@ -416,6 +421,13 @@ impl PotatoConnection {
         hdr[56..64].copy_from_slice(&keystream_hdr[56..64]);
 
         stream.write_all(&hdr).map_err(|e| format!("发送 Obfuscated2 头失败: {}", e))?;
+
+        if debug_enabled() {
+            eprintln!(
+                "[obfuscated2] cabecera 64 bytes enviada a {}:{} | key_id=0x{:016X}",
+                host, port, key_id
+            );
+        }
 
         let mut sess_bytes = [0u8; 8];
         fill_random(&mut sess_bytes);
@@ -490,6 +502,13 @@ impl PotatoConnection {
             .write_all(&hdr)
             .map_err(|e| format!("reconnect 发送 Obfuscated2 头失败: {}", e))?;
 
+        if debug_enabled() {
+            eprintln!(
+                "[reconnect] Obfuscated2 header enviado a {}:{}",
+                self.host, self.port
+            );
+        }
+
         let mut sess_bytes = [0u8; 8];
         fill_random(&mut sess_bytes);
         self.session_id = u64::from_le_bytes(sess_bytes);
@@ -505,6 +524,13 @@ impl PotatoConnection {
     }
 
     fn handshake(&mut self) -> Result<(), String> {
+        if debug_enabled() {
+            eprintln!(
+                "[handshake] inicio | salt=0x{:016X} session=0x{:016X} time_offset={}s key_id=0x{:016X}",
+                self.server_salt, self.session_id, self.time_offset, self.key_id
+            );
+        }
+
         let mut ping_payload = Vec::with_capacity(12);
         ping_payload.extend_from_slice(&CTOR_PING.to_le_bytes());
         ping_payload.extend_from_slice(&0x12345678u64.to_le_bytes());
@@ -512,11 +538,17 @@ impl PotatoConnection {
         let mut last_ctor: Option<u32> = None;
         let mut last_err: Option<String> = None;
 
-        for _ in 0..10 {
+        for attempt in 0..10 {
+            if debug_enabled() {
+                eprintln!("[handshake] intento {}/10 → envío ping", attempt + 1);
+            }
             let _mid = self.send_raw(&ping_payload)?;
             let (rmid, body) = match self.recv_raw() {
                 Ok(res) => res,
                 Err(e) => {
+                    if debug_enabled() {
+                        eprintln!("[handshake] recv_raw falló en intento {}: {}", attempt + 1, e);
+                    }
                     last_err = Some(e);
                     continue;
                 }
@@ -528,7 +560,16 @@ impl PotatoConnection {
                 }
                 let ctor = u32::from_le_bytes([item_body[0], item_body[1], item_body[2], item_body[3]]);
                 last_ctor = Some(ctor);
+                if debug_enabled() {
+                    eprintln!(
+                        "[handshake] recibido ctor=0x{:08X} len={} mid={}",
+                        ctor, item_body.len(), item_mid
+                    );
+                }
                 if ctor == CTOR_PONG {
+                    if debug_enabled() {
+                        eprintln!("[handshake] ✅ PONG recibido — handshake OK");
+                    }
                     return Ok(());
                 }
                 if ctor == CTOR_NEW_SESSION_CREATED && item_body.len() >= 28 {
@@ -537,6 +578,9 @@ impl PotatoConnection {
                         item_body[24], item_body[25], item_body[26], item_body[27],
                     ]);
                     self.server_salt = salt;
+                    if debug_enabled() {
+                        eprintln!("[handshake] NEW_SESSION_CREATED, nuevo salt=0x{:016X}", salt);
+                    }
                     let ack = build_msgs_ack(item_mid);
                     self.send_raw_seq(&ack, Some(0)).ok();
                     continue;
@@ -547,9 +591,15 @@ impl PotatoConnection {
                         item_body[24], item_body[25], item_body[26], item_body[27],
                     ]);
                     self.server_salt = salt;
+                    if debug_enabled() {
+                        eprintln!("[handshake] BAD_SERVER_SALT, nuevo salt=0x{:016X}", salt);
+                    }
                     continue;
                 }
                 if let Some((_bad_id, _bad_seq, err_code)) = parse_bad_msg_notification(&item_body) {
+                    if debug_enabled() {
+                        eprintln!("[handshake] BAD_MSG_NOTIFICATION error_code={}", err_code);
+                    }
                     if err_code == 16 || err_code == 17 {
                         let local_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
                         self.time_offset = calc_time_offset(item_mid, local_now);
@@ -642,14 +692,41 @@ impl PotatoConnection {
 
         self.enc.apply(&mut frame);
         self.stream.write_all(&frame).map_err(|e| format!("发送数据失败: {}", e))?;
+
+        if debug_enabled() {
+            eprintln!(
+                "[send_raw] mid={} seq={} payload_len={} frame_len={}",
+                mid, seq, payload.len(), frame.len()
+            );
+        }
+
         Ok(mid)
     }
 
     pub fn recv_raw(&mut self) -> Result<(i64, Vec<u8>), String> {
+        if debug_enabled() {
+            eprintln!("[recv_raw] esperando primer byte del frame...");
+        }
         let mut first = [0u8; 1];
-        self.stream.read_exact(&mut first).map_err(|e| format!("读取帧长首字节失败: {}", e))?;
+        self.stream.read_exact(&mut first).map_err(|e| {
+            if debug_enabled() {
+                eprintln!(
+                    "[recv_raw] ERROR leyendo primer byte: {} (kind={:?})",
+                    e,
+                    e.kind()
+                );
+            }
+            format!("读取帧长首字节失败: {}", e)
+        })?;
         let first_raw = first[0];
         self.dec.apply(&mut first);
+
+        if debug_enabled() {
+            eprintln!(
+                "[recv_raw] primer byte ok: raw=0x{:02X} → len_code=0x{:02X}",
+                first_raw, first[0]
+            );
+        }
 
         let n = if first[0] < 0x7F {
             (first[0] as usize) * 4
@@ -668,6 +745,10 @@ impl PotatoConnection {
 
         if n > 16 * 1024 * 1024 {
             return Err(format!("帧长异常过大（{} 字节），可能收到未加密错误或连接错位", n));
+        }
+
+        if debug_enabled() {
+            eprintln!("[recv_raw] frame length = {} bytes", n);
         }
 
         let mut buf = vec![0u8; n];
@@ -696,6 +777,13 @@ impl PotatoConnection {
 
         if plain.len() < 32 + mlen {
             return Err("明文长度不足".to_string());
+        }
+
+        if debug_enabled() {
+            eprintln!(
+                "[recv_raw] OK mid={} body_len={} (total_plain={})",
+                mid, mlen, plain.len()
+            );
         }
 
         Ok((mid, plain[32..32 + mlen].to_vec()))
@@ -948,7 +1036,7 @@ fn connect_stream(host: &str, port: u16, explicit_proxy: Option<&str>, timeout: 
     };
 
     if let Some(ref p_str) = proxy {
-        // 2026-11-19 增强：以前只认 IP:port，`--proxy myproxy.local:1080` 直接报
+        // 2026-11-19 增强：以前只认 IP:port`--proxy myproxy.local:1080` 直接报
         // 「非法代理地址」。现在解析失败时回落到 DNS 解析。
         let proxy_addr: SocketAddr = match p_str.parse::<SocketAddr>() {
             Ok(a) => a,
@@ -1001,11 +1089,26 @@ fn connect_stream(host: &str, port: u16, explicit_proxy: Option<&str>, timeout: 
             _ => {}
         }
 
+        if debug_enabled() {
+            eprintln!(
+                "[connect] TCP OK vía proxy {} → {}:{}",
+                p_str, host, port
+            );
+        }
+
         Ok((s, proxy))
     } else {
         let target = format!("{}:{}", host, port);
         let s = TcpStream::connect_timeout(&target.parse().map_err(|e| format!("地址解析失败: {}", e))?, timeout)
             .map_err(|e| format!("直连失败: {}", e))?;
+
+        if debug_enabled() {
+            eprintln!(
+                "[connect] TCP OK → {}:{} (directo)",
+                host, port
+            );
+        }
+
         Ok((s, None))
     }
 }
@@ -1017,14 +1120,10 @@ mod tests {
     #[test]
     fn gui_endpoint_candidates_parses_netstat() {
         let out = concat!(
-            "  TCP    10.20.0.1:61094        13.248.181.102:20334   ESTABLISHED     14828
-",
-            "  TCP    10.20.0.1:60001        13.248.205.64:20334    ESTABLISHED     99
-",
-            "  TCP    10.20.0.1:60002        198.20.0.31:443        ESTABLISHED     14828
-",
-            "  TCP    10.20.0.1:60003        127.0.0.1:20334        ESTABLISHED     5
-"
+            "  TCP    10.20.0.1:61094        13.248.181.102:20334   ESTABLISHED     14828\n",
+            "  TCP    10.20.0.1:60001        13.248.205.64:20334    ESTABLISHED     99\n",
+            "  TCP    10.20.0.1:60002        198.20.0.31:443        ESTABLISHED     14828\n",
+            "  TCP    10.20.0.1:60003        127.0.0.1:20334        ESTABLISHED     5\n"
         );
         let v = gui_endpoint_candidates(out);
         assert_eq!(v, vec!["13.248.181.102:20334".to_string()]);
@@ -1045,8 +1144,7 @@ mod tests {
     fn endpoint_candidates_order_and_dedupe() {
         let v = endpoint_candidates(
             Some("13.248.181.102:20334"),
-            Some("  TCP    1.2.3.4:1  13.248.181.102:20334  ESTABLISHED  1
-"),
+            Some("  TCP    1.2.3.4:1  13.248.181.102:20334  ESTABLISHED  1\n"),
         );
         assert_eq!(v.first().unwrap(), "13.248.181.102:20334");
         assert_eq!(v.iter().filter(|e| *e == "13.248.181.102:20334").count(), 1);
