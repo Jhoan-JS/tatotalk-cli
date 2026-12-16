@@ -11,9 +11,9 @@ use super::*;
 // ---------------------------------------------------------------------------
 // 4. send
 // ---------------------------------------------------------------------------
-/// 去掉消息末尾的换行/空白。
-/// 坑：`--text-file` / `--stdin` 读入的文本常带文件末尾 `\n`（编辑器、echo、heredoc 都留），
-/// 原样发送会在客户端多出一条空行。中间换行保留，只修剪尾部。
+/// Strip trailing newlines and whitespace from a message.
+/// `--text-file` / `--stdin` often keep a trailing `\n` (editors, echo, and heredocs all do).
+/// Sending it as-is adds a blank line in the client. Interior newlines stay; only the tail is trimmed.
 pub fn trim_msg_trailing(s: &str) -> &str {
     s.trim_end()
 }
@@ -46,9 +46,9 @@ pub fn send_message_inner(
 
     let before_id = fetch_latest_real_id(conn, &spec, access_hash).unwrap_or(0);
     let raw = conn.invoke(&w.build())?;
-    let mut verdict = types::judge_response(&raw, "发送消息")?;
+    let mut verdict = types::judge_response(&raw, "send message")?;
 
-    let needs_confirm = verdict.contains("需回读确认");
+    let needs_confirm = verdict.contains("needs read-back");
     let text_trim = text.trim().to_string();
     let tries = if needs_confirm { 6 } else { 2 };
     let mut new_real_id: Option<u32> = None;
@@ -60,7 +60,7 @@ pub fn send_message_inner(
             if new_id > before_id && new_text.trim() == text_trim {
                 new_real_id = Some(new_id);
                 if needs_confirm {
-                    verdict = "updates(已回读确认落库)".to_string();
+                    verdict = "updates(read-back confirmed, stored)".to_string();
                 }
                 break;
             }
@@ -68,7 +68,7 @@ pub fn send_message_inner(
     }
     if needs_confirm && new_real_id.is_none() {
         return Err(format!(
-            "发送未确认：服务端返回 updates 但无新消息 update；回读 {} 次仍未发现 id>{} 且内容为 {:?} 的新消息",
+            "send unconfirmed: server returned updates with no new-message update; {} rereads found no new message with id>{} and text {:?}",
             tries,
             before_id,
             text_trim.chars().take(30).collect::<String>()
@@ -95,9 +95,9 @@ pub fn cmd_send(
             verdict
         );
     } else {
-        let rt = reply_to.map(|v| format!("（回复 #{}）", v)).unwrap_or_default();
-        let rid = new_real_id.map(|v| format!("，real_id {}", v)).unwrap_or_default();
-        println!("消息已发送至 {}{}（{}{}）", spec, rt, verdict, rid);
+        let rt = reply_to.map(|v| format!(" (reply #{})", v)).unwrap_or_default();
+        let rid = new_real_id.map(|v| format!(", real_id {}", v)).unwrap_or_default();
+        println!("message sent to {}{} ({}{})", spec, rt, verdict, rid);
     }
     Ok(())
 }
@@ -114,22 +114,24 @@ pub fn edit_message_inner(
     let new_text = trim_msg_trailing(new_text);
     let (spec, access_hash) = resolve_or_name(conn, peer_arg)?;
 
-    // 2026-11-18：回读窗口原来固定 50 条 → 编辑/删除「50 条之前」的老消息必然读不到，
-    // 于是报「编辑未确认 / 未能回读确认」。现在按消息 id 精确定位回读（offset_id=id+1）。
+    // 2026-11-18: the reread window was a fixed 50 messages, so editing or deleting
+    // anything older than that always missed and reported "edit unconfirmed /
+    // reread confirmation unavailable". Reread is now exact by message id (offset_id=id+1).
 
     let mut w = TLWriter::new();
     w.ctor(schema::find_ctor("messages.editMessage").unwrap());
-    w.int(0x800); // flags: bit 11 包含 message 文本
+    w.int(0x800); // flags: bit 11 includes the message text
     write_input_peer(&mut w, &spec, access_hash)?;
     w.int(msg_id);
     w.string(new_text);
 
     let raw = conn.invoke(&w.build())?;
-    let mut verdict = types::judge_response(&raw, "编辑消息")?;
+    let mut verdict = types::judge_response(&raw, "edit message")?;
 
-    // edit 以前只看响应就报成功，和 delete 的假成功是同一类问题。
-    // 现在补上回读确认：真去读，看这条消息的文本是不是已经变成新内容。
-    // 回读也要重试（刚写完立刻读可能读到旧值）
+    // edit used to report success from the response alone, the same false-success
+    // class as delete. It now rereads and checks that the text is actually the
+    // new content. The reread retries, because a read immediately after the write
+    // can still see the old value.
     let mut edit_confirmed = false;
     let mut last_actual: Option<String> = None;
     let mut saw_msg = false;
@@ -152,17 +154,17 @@ pub fn edit_message_inner(
     }
 
     if edit_confirmed {
-        verdict = format!("{}（已回读确认）", verdict);
+        verdict = format!("{} (confirmed by reread)", verdict);
     } else if saw_msg {
         return Err(format!(
-            "编辑未生效：服务端返回 {}，但回读到的文本仍是 {:?}（期望 {:?}）",
+            "edit did not apply: server returned {}, but the reread text is still {:?} (expected {:?})",
             verdict,
             last_actual.unwrap_or_default().chars().take(60).collect::<String>(),
             new_text.chars().take(60).collect::<String>()
         ));
     } else {
         return Err(format!(
-            "编辑未确认：服务端返回 {}，但回读里找不到消息 #{}",
+            "edit unconfirmed: server returned {}, but reread could not find message #{}",
             verdict, msg_id
         ));
     }
@@ -177,19 +179,19 @@ pub fn cmd_edit(conn: &mut PotatoConnection, peer_arg: &str, msg_id: i32, new_te
             spec, msg_id, verdict
         );
     } else {
-        println!("消息 {} 已修改（{}）。", msg_id, verdict);
+        println!("message {} edited ({}).", msg_id, verdict);
     }
     Ok(())
 }
 
-/// 回读指定消息的正文。读不到消息返回 `Some(None)`；整次请求失败返回 `None`。
+/// Reread one message's body. `Some(None)` if the message is missing; `None` if the request fails.
 fn fetch_message_text(
     conn: &mut PotatoConnection,
     spec: &str,
     access_hash: u64,
     msg_id: i32,
 ) -> Option<Option<String>> {
-    // 精确回读：offset_id = msg_id+1、limit = 1 → 正好命中这一条（不限窗口大小）
+    // Exact reread: offset_id = msg_id+1, limit = 1 hits this one message (no window cap).
     let raw = fetch_history_at(conn, spec, access_hash, msg_id).ok()?;
     let msgs = types::parse_messages_container(&raw).ok()?;
     Some(msgs.iter().find(|m| m.real_id == msg_id as u32).map(|m| m.text.clone()))
@@ -198,8 +200,8 @@ fn fetch_message_text(
 // ---------------------------------------------------------------------------
 // 6. delete
 // ---------------------------------------------------------------------------
-/// 删除单条消息（含回读确认）。返回 (verified, verdict 描述)。
-/// verified=false 表示读不到回读结果（以响应构造器判定为准）。
+/// Delete one message (with reread confirmation). Returns (verified, verdict text).
+/// verified=false means the reread result could not be read (the response constructor is the verdict).
 fn delete_one(
     conn: &mut PotatoConnection,
     spec: &str,
@@ -208,34 +210,34 @@ fn delete_one(
 ) -> Result<(bool, String), String> {
     let mut w = TLWriter::new();
     if spec.starts_with("channel_") {
-        let ch_id: u32 = spec[8..].parse().map_err(|e| format!("非法 channel id: {}", e))?;
+        let ch_id: u32 = spec[8..].parse().map_err(|e| format!("invalid channel id: {}", e))?;
         w.ctor(schema::find_ctor("channels.deleteMessages").unwrap());
-        // channels.deleteMessages#84C1FD4E 的第一个参数是 **InputChannel#AFEB712E**
-        // （id:int + access_hash:long），不是 InputPeerChannel#20ADAEF8。
+        // The first argument of channels.deleteMessages#84C1FD4E is **InputChannel#AFEB712E**
+        // (id:int + access_hash:long), not InputPeerChannel#20ADAEF8.
         w.ctor(0xAFEB712E);
         w.int(ch_id as i32);
         w.ulong(access_hash);
         w.ctor(types::C_VECTOR).int(1).int(msg_id);
     } else {
         w.ctor(schema::find_ctor("messages.deleteMessages").unwrap());
-        w.int(1); // flags: bit 0 = 1 (revoke 为对方删除)
+        w.int(1); // flags: bit 0 = 1 (revoke, so the other side deletes too)
         w.ctor(types::C_VECTOR).int(1).int(msg_id);
     }
 
     let raw = conn.invoke(&w.build())?;
-    let verdict = types::judge_response(&raw, "撤回消息")?;
+    let verdict = types::judge_response(&raw, "revoke message")?;
 
     match fetch_msg_exists(conn, spec, access_hash, msg_id) {
-        Some(false) => Ok((true, format!("{}（已回读确认）", verdict))),
+        Some(false) => Ok((true, format!("{} (confirmed by reread)", verdict))),
         Some(true) => Err(format!(
-            "撤回失败：服务端返回 {}，但消息 {} 仍在会话 {} 中。",
+            "revoke failed: server returned {}, but message {} is still in chat {}.",
             verdict, msg_id, spec
         )),
-        None => Ok((false, format!("{}（未能回读确认）", verdict))),
+        None => Ok((false, format!("{} (reread confirmation unavailable)", verdict))),
     }
 }
 
-/// 设置频道/群组头像（支持 `channel_*` 与普通群 `chat_*`）。
+/// Set a channel or group photo (`channel_*` and ordinary group `chat_*`).
 pub fn cmd_set_photo(
     conn: &mut PotatoConnection,
     peer_arg: &str,
@@ -244,17 +246,17 @@ pub fn cmd_set_photo(
 ) -> Result<(), String> {
     let (spec, access_hash) = resolve_or_name(conn, peer_arg)?;
     let (is_chat, gid): (bool, i32) = if let Some(rest) = spec.strip_prefix("channel_") {
-        (false, rest.parse().map_err(|_| format!("无效的 channel id: {}", spec))?)
+        (false, rest.parse().map_err(|_| format!("invalid channel id: {}", spec))?)
     } else if let Some(rest) = spec.strip_prefix("chat_") {
-        (true, rest.parse().map_err(|_| format!("无效的 chat id: {}", spec))?)
+        (true, rest.parse().map_err(|_| format!("invalid chat id: {}", spec))?)
     } else {
-        return Err(format!("set-photo 仅支持群组/频道（channel_* / chat_*），当前目标：{}", spec));
+        return Err(format!("set-photo only supports groups/channels (channel_* / chat_*), current target: {}", spec));
     };
 
     let file_bytes = std::fs::read(file_path)
-        .map_err(|e| format!("读取头像文件 {} 失败: {}", file_path, e))?;
+        .map_err(|e| format!("failed to read avatar file {}: {}", file_path, e))?;
     if file_bytes.is_empty() {
-        return Err("头像文件为空".to_string());
+        return Err("avatar file is empty".to_string());
     }
     let filename = std::path::Path::new(file_path)
         .file_name()
@@ -290,7 +292,7 @@ pub fn cmd_set_photo(
         };
         if up_ctor != types::C_BOOL_TRUE {
             return Err(format!(
-                "上传头像第 {}/{} 片失败: 0x{:08X}",
+                "avatar upload part {}/{} failed: 0x{:08X}",
                 part + 1,
                 total_parts,
                 up_ctor
@@ -321,7 +323,7 @@ pub fn cmd_set_photo(
     };
     if rctor == 0x2144CA19 {
         let emsg = crate::types::rpc_error_message(&resp);
-        return Err(format!("设置头像失败: {}", emsg));
+        return Err(format!("failed to set photo: {}", emsg));
     }
     if as_json {
         println!(
@@ -333,7 +335,7 @@ pub fn cmd_set_photo(
         );
     } else {
         println!(
-            "已更新 {} 头像：{}（{} 字节，响应 0x{:08X}）",
+            "updated photo for {}: {} ({} bytes, response 0x{:08X})",
             spec,
             filename,
             file_bytes.len(),
@@ -343,7 +345,7 @@ pub fn cmd_set_photo(
     Ok(())
 }
 
-/// 置顶或取消置顶频道/群组消息（channels.updatePinnedMessage#A72DED52）。
+/// Pin or unpin a channel/group message (channels.updatePinnedMessage#A72DED52).
 pub fn cmd_pin(
     conn: &mut PotatoConnection,
     peer_arg: &str,
@@ -355,9 +357,9 @@ pub fn cmd_pin(
     let (spec, access_hash) = resolve_or_name(conn, peer_arg)?;
     let cid: i32 = spec
         .strip_prefix("channel_")
-        .ok_or_else(|| format!("置顶仅支持群组/频道（channel_*），当前目标：{}", spec))?
+        .ok_or_else(|| format!("pin only supports groups/channels (channel_*), current target: {}", spec))?
         .parse()
-        .map_err(|_| format!("无效的 channel id: {}", spec))?;
+        .map_err(|_| format!("invalid channel id: {}", spec))?;
     let ah = access_hash;
     let flags: u32 = if silent { 1 } else { 0 };
     let target_id: i32 = if unpin { 0 } else { msg_id };
@@ -376,7 +378,7 @@ pub fn cmd_pin(
     };
     if rctor == 0x2144CA19 {
         let emsg = crate::types::rpc_error_message(&resp);
-        return Err(format!("置顶失败: {}", emsg));
+        return Err(format!("pin failed: {}", emsg));
     }
     let action = if unpin { "unpinned" } else { "pinned" };
     if as_json {
@@ -385,9 +387,9 @@ pub fn cmd_pin(
             action, spec, target_id, silent, rctor
         );
     } else if unpin {
-        println!("已取消置顶：{}（响应 0x{:08X}）", spec, rctor);
+        println!("unpinned: {} (response 0x{:08X})", spec, rctor);
     } else {
-        println!("已置顶消息 #{} → {}（响应 0x{:08X}）", msg_id, spec, rctor);
+        println!("pinned message #{} -> {} (response 0x{:08X})", msg_id, spec, rctor);
     }
     Ok(())
 }
@@ -406,7 +408,7 @@ pub fn cmd_delete(
         match delete_one(conn, &spec, access_hash, id) {
             Ok((verified, verdict)) => {
                 if !as_json {
-                    println!("✓ #{} 已删除（{}）", id, verdict);
+                    println!("✓ #{} deleted ({})", id, verdict);
                 }
                 ok.push((id, verified, verdict));
             }
@@ -422,7 +424,7 @@ pub fn cmd_delete(
                 verified, spec, id, json_escape(verdict)
             );
         } else {
-            println!("消息 {} 已删除（{}）。", id, verdict);
+            println!("message {} deleted ({}).", id, verdict);
         }
         return Ok(());
     }
@@ -444,19 +446,19 @@ pub fn cmd_delete(
         );
     } else {
         println!(
-            "完成：删除 {} / {} 条{}",
+            "done: deleted {} / {}{}",
             ok.len(),
             msg_ids.len(),
             if fails.is_empty() {
                 String::new()
             } else {
-                format!("；失败：{}", fails.join("; "))
+                format!("; failed: {}", fails.join("; "))
             }
         );
     }
     if !fails.is_empty() {
         return Err(format!(
-            "{} / {} 条删除成功；失败：{}",
+            "{} / {} deleted; failed: {}",
             ok.len(),
             msg_ids.len(),
             fails.join("; ")
@@ -465,15 +467,15 @@ pub fn cmd_delete(
     Ok(())
 }
 
-/// 取目标会话最新一条消息的 real_id（读不到返回 None）。
+/// Latest message real_id in the target chat (None if it cannot be read).
 pub(super) fn fetch_latest_real_id(conn: &mut PotatoConnection, spec: &str, ah: u64) -> Option<u32> {
     fetch_latest_message(conn, spec, ah).map(|(id, _)| id)
 }
 
-/// 精确取一条消息的原始响应字节。
-/// getHistory 的 offset_id 语义：`offset_id = N` 时只返回 **real_id < N** 的消息。
-/// 所以 offset_id = msg_id + 1、limit = 1 恰好命中目标这一条；消息不存在时会返回
-/// 更老的一条邻居，调用方按 real_id 比对即可判定「不存在」。
+/// Fetch the raw response bytes for one exact message.
+/// getHistory offset_id: `offset_id = N` returns only messages with **real_id < N**.
+/// So offset_id = msg_id + 1 and limit = 1 hits the target. If it is gone, an older
+/// neighbor is returned; the caller compares real_id and treats a mismatch as missing.
 pub(super) fn fetch_history_at(
     conn: &mut PotatoConnection,
     spec: &str,
@@ -492,7 +494,7 @@ pub(super) fn fetch_history_at(
     conn.invoke(&w.build())
 }
 
-/// 取目标会话最新一条消息的 (real_id, 展示文本)。
+/// Latest message in the target chat as (real_id, display text).
 pub(super) fn fetch_latest_message(
     conn: &mut PotatoConnection,
     spec: &str,
@@ -508,7 +510,7 @@ pub(super) fn fetch_latest_message(
     msgs.first().map(|m| (m.real_id, display_text(m)))
 }
 
-/// 回读最近 N 条消息的文本，用于确认「刚发的内容真的落库了」。
+/// Reread the text of the latest N messages to confirm the send was stored.
 #[allow(dead_code)]
 pub(super) fn fetch_recent_texts(
     conn: &mut PotatoConnection,
@@ -526,14 +528,14 @@ pub(super) fn fetch_recent_texts(
     Some(msgs.into_iter().map(|m| m.text.trim().to_string()).collect())
 }
 
-/// 回读历史，判断某条消息是否还在。读不到返回 None。
+/// Reread history and report whether a message is still there. None if the read fails.
 pub(super) fn fetch_msg_exists(
     conn: &mut PotatoConnection,
     spec: &str,
     access_hash: u64,
     msg_id: i32,
 ) -> Option<bool> {
-    // 精确回读（不限 50 条窗口），老消息也能确认是否已删
+    // Exact reread (not capped at a 50-message window), so old messages can be confirmed deleted.
     let raw = fetch_history_at(conn, spec, access_hash, msg_id).ok()?;
     let msgs = types::parse_messages_container(&raw).ok()?;
     Some(msgs.iter().any(|m| m.real_id == msg_id as u32))
@@ -549,9 +551,9 @@ pub fn cmd_draft(
     text: Option<&str>,
     as_json: bool,
 ) -> Result<(), String> {
-    // 写草稿模式：--peer + --text。
-    // 实测：服务端未实现 messages.saveDraft（RPC 400: NOT_IMPLEMENTED），
-    // 降级方案为写入系统剪贴板，供人在客户端粘贴确认后手动发送。
+    // Write-draft mode: --peer + --text.
+    // Measured: the server does not implement messages.saveDraft (RPC 400: NOT_IMPLEMENTED).
+    // Fallback: write the system clipboard so a person can paste, check, and send in the client.
     if let Some(text) = text {
         #[cfg(windows)]
         {
@@ -559,7 +561,7 @@ pub fn cmd_draft(
             let mut child = std::process::Command::new("clip")
                 .stdin(std::process::Stdio::piped())
                 .spawn()
-                .map_err(|e| format!("clip.exe 启动失败: {}", e))?;
+                .map_err(|e| format!("failed to start clip.exe: {}", e))?;
             let mut u16bytes: Vec<u8> = vec![0xFF, 0xFE]; // UTF-16LE BOM
             for u in text.encode_utf16() {
                 u16bytes.extend_from_slice(&u.to_le_bytes());
@@ -567,13 +569,13 @@ pub fn cmd_draft(
             child
                 .stdin
                 .take()
-                .ok_or("拿不到 clip stdin")?
+                .ok_or("could not get clip stdin")?
                 .write_all(&u16bytes)
-                .map_err(|e| format!("写剪贴板失败: {}", e))?;
+                .map_err(|e| format!("failed to write clipboard: {}", e))?;
             drop(child.stdin.take());
-            let status = child.wait().map_err(|e| format!("等待 clip 失败: {}", e))?;
+            let status = child.wait().map_err(|e| format!("failed while waiting for clip: {}", e))?;
             if !status.success() {
-                return Err("clip.exe 写入剪贴板未成功".to_string());
+                return Err("clip.exe did not write the clipboard".to_string());
             }
         }
         #[cfg(not(windows))]
@@ -605,29 +607,29 @@ pub fn cmd_draft(
                 }
             }
             if !copied {
-                return Err("未找到可用的系统剪贴板命令（需 pbcopy / wl-copy / xclip / xsel）".to_string());
+                return Err("no usable system clipboard command (need pbcopy / wl-copy / xclip / xsel)".to_string());
             }
         }
         if as_json {
             println!(
-                "{{\"status\":\"ok\",\"target\":\"clipboard\",\"chars\":{},\"sent\":false,\"peer_hint\":\"{}\",\"note\":\"服务端不支持云草稿(saveDraft NOT_IMPLEMENTED)，内容已进剪贴板，请到 GUI 输入框粘贴确认后发送\"}}",
+                "{{\"status\":\"ok\",\"target\":\"clipboard\",\"chars\":{},\"sent\":false,\"peer_hint\":\"{}\",\"note\":\"server has no cloud draft (saveDraft NOT_IMPLEMENTED); text is on the clipboard, paste it into the GUI input, check it, then send\"}}",
                 text.chars().count(),
                 peer_arg.unwrap_or("")
             );
         } else {
-            println!("=== 内容已写入剪贴板（未发送）===");
-            println!("  内容 : {} 字符", text.chars().count());
+            println!("=== text written to clipboard (not sent) ===");
+            println!("  text : {} chars", text.chars().count());
             if let Some(p) = peer_arg {
-                println!("  目标 : {}（提示，粘贴时自行确认）", p);
+                println!("  target : {} (hint; confirm when pasting)", p);
             }
-            println!("  下一步 : 到客户端 GUI 输入框粘贴 → 人工检查 → 手动发送");
-            println!("  说明 : 服务端未实现云草稿同步（saveDraft NOT_IMPLEMENTED 实测），");
-            println!("         无法直接写 GUI 输入框；剪贴板是唯一不发送的通道。");
+            println!("  next : paste into the client GUI input -> check -> send manually");
+            println!("  note : the server has no cloud draft sync (saveDraft NOT_IMPLEMENTED, measured),");
+            println!("         so the GUI input cannot be written directly; the clipboard is the only path that does not send.");
         }
         return Ok(());
     }
-    // 以前这里是硬编码的桩，直接打印「草稿为空」而不真的问服务器。
-    // 现在真调 messages.getAllDrafts#6A3F8D65（0 入参），按实际响应汇报。
+    // This used to be a hardcoded stub that printed "draft is empty" without asking the server.
+    // It now calls messages.getAllDrafts#6A3F8D65 (0 args) and reports the real response.
     let mut w = TLWriter::new();
     w.ctor(schema::find_ctor("messages.getAllDrafts").unwrap());
 
@@ -641,26 +643,26 @@ pub fn cmd_draft(
                         c, raw.len()
                     );
                 } else {
-                    println!("=== 草稿信息 ===");
-                    println!("  服务端响应 : 0x{:08X} ({} 字节)", c, raw.len());
-                    println!("  说明       : 服务端返回了数据，但 Draft 结构解析尚未实现");
+                    println!("=== draft info ===");
+                    println!("  server response : 0x{:08X} ({} bytes)", c, raw.len());
+                    println!("  note            : the server returned data, but Draft parsing is not implemented yet");
                 }
                 return Ok(());
             }
-            Err("getAllDrafts 响应过短".to_string())
+            Err("getAllDrafts response too short".to_string())
         }
         Err(e) => {
             if as_json {
                 println!(
-                    "{{\"status\":\"unsupported\",\"cloud_draft_support\":false,\"error\":\"{}\",\"note\":\"Tato Talk 服务端未实现云端草稿同步，草稿仅存客户端本地\"}}",
+                    "{{\"status\":\"unsupported\",\"cloud_draft_support\":false,\"error\":\"{}\",\"note\":\"Tato Talk server has no cloud draft sync; drafts stay on the client\"}}",
                     json_escape(&e)
                 );
                 Ok(())
             } else {
-                println!("=== 草稿信息 ===");
-                println!("  查询结果 : {}", e);
-                println!("  结论     : Tato Talk 服务端未实现云端草稿同步（messages.getAllDrafts 不可用），");
-                println!("             输入框草稿只保存在客户端本地，CLI 无法读取。");
+                println!("=== draft info ===");
+                println!("  query result : {}", e);
+                println!("  conclusion   : Tato Talk server has no cloud draft sync (messages.getAllDrafts is unavailable),");
+                println!("                 so input drafts stay on the client and the CLI cannot read them.");
                 Ok(())
             }
         }
@@ -669,9 +671,9 @@ pub fn cmd_draft(
 
 
 // ---------------------------------------------------------------------------
-// 10e. forward —— 转发消息
+// 10e. forward — forward messages
 // ---------------------------------------------------------------------------
-/// 目标会话最近 N 条的展示文本（display_text），供转发回读确认用。
+/// Display text of the latest N messages in the target chat, for forward reread confirmation.
 #[allow(dead_code)]
 fn fetch_recent_display_texts(
     conn: &mut PotatoConnection,
@@ -689,7 +691,7 @@ fn fetch_recent_display_texts(
     Some(msgs.iter().map(|m| display_text(m).trim().to_string()).collect())
 }
 
-/// 转发单条消息（含回读确认）。成功返回 (响应描述, 目标会话新消息 real_id)。
+/// Forward one message (with reread confirmation). On success returns (response text, new real_id in the target chat).
 fn forward_one(
     conn: &mut PotatoConnection,
     from_spec: &str,
@@ -698,12 +700,13 @@ fn forward_one(
     to_ah: u64,
     msg_id: i32,
 ) -> Result<(String, u32), String> {
-    // 先取源消息内容（回读确认用）
+    // Read the source message first (used for reread confirmation).
     let src = fetch_single_message(conn, from_spec, from_ah, msg_id)?
-        .ok_or_else(|| format!("源消息 #{} 不存在或已删除（{}）", msg_id, from_spec))?;
+        .ok_or_else(|| format!("source message #{} does not exist or was deleted ({})", msg_id, from_spec))?;
     let src_text = display_text(&src.0);
-    // 目标会话当前最新消息 id —— 必须在**转发之前**取，否则拿到的是转发后的新消息，
-    // `new_id > before_id` 恒为 false（自己踩过：第一版就写反了顺序）。
+    // Latest id in the target chat. Must be taken **before** the forward, or it is
+    // the forwarded message and `new_id > before_id` is always false (the first
+    // version had the order backwards).
     let before_id = fetch_latest_real_id(conn, to_spec, to_ah).unwrap_or(0);
 
     let now = SystemTime::now()
@@ -712,7 +715,7 @@ fn forward_one(
         .as_nanos();
     let random_id = (now as i64) & 0x7FFFFFFFFFFFFFFF;
 
-    // messages.forwardMessages#708E0195（ctor 与上游一致，按上游布局）：
+    // messages.forwardMessages#708E0195 (ctor matches upstream, laid out the same way):
     //   flags | from_peer | id:Vector<int> | random_id:Vector<long> | to_peer
     let mut w = TLWriter::new();
     w.ctor(schema::find_ctor("messages.forwardMessages").unwrap());
@@ -722,13 +725,15 @@ fn forward_one(
     w.ctor(types::C_VECTOR).int(1).long(random_id);
     write_input_peer(&mut w, to_spec, to_ah)?;
     let raw = conn.invoke(&w.build())?;
-    let verdict = types::judge_response(&raw, "转发消息")?;
+    let verdict = types::judge_response(&raw, "forward message")?;
 
-    // 回读确认（2026-11-18 重写）：
-    //   旧实现是「目标最近 30 条里出现同样文本」→ 转发任何媒体都必然误判成功
-    //   （媒体展示文本恒为 [图片]/[文件]，目标里本来就有）。
-    //   现在改为：转发前记下目标最新消息 id，转发后必须出现 **id 更大的新消息**，
-    //   且它的展示文本与源消息一致（媒体按占位符比，文本按全文比）。
+    // Reread confirmation (rewritten 2026-11-18):
+    //   The old check was "the same text appears in the target's latest 30", so
+    //   forwarding any media was a false success (media display text is always
+    //   [photo]/[file], and the target already had some).
+    //   Now: record the target's latest id before the forward. After it, a
+    //   **newer id** must appear, and its display text must match the source
+    //   (placeholders for media, full text for text).
     let want = src_text.trim().to_string();
     let mut confirmed = false;
     let mut new_real_id: Option<u32> = None;
@@ -738,7 +743,7 @@ fn forward_one(
         }
         if let Some((new_id, new_text)) = fetch_latest_message(conn, to_spec, to_ah) {
             if new_id > before_id && new_text.trim() == want {
-                // 2026-11-19：新消息 real_id 一并返回（转发完直接可引用/删除）
+                // 2026-11-19: also return the new message real_id (so it can be referenced or deleted immediately).
                 new_real_id = Some(new_id);
                 confirmed = true;
                 break;
@@ -747,7 +752,7 @@ fn forward_one(
     }
     if !confirmed {
         return Err(format!(
-            "转发未确认：服务端返回 {}，但目标 {} 没有出现内容为 {:?} 的新消息",
+            "forward unconfirmed: server returned {}, but target {} has no new message with text {:?}",
             verdict,
             to_spec,
             want.chars().take(40).collect::<String>()
@@ -756,8 +761,8 @@ fn forward_one(
     Ok((verdict, new_real_id.unwrap_or(0)))
 }
 
-/// 2026-11-19：--id 支持逗号分隔多条（批量转发）。
-/// 逐条转发 + 逐条回读确认；单条时保持旧输出形状，多条时输出汇总。
+/// 2026-11-19: --id accepts a comma-separated list (batch forward).
+/// Forward and reread-confirm one by one. A single id keeps the old output shape; several ids print a summary.
 pub fn cmd_forward(
     conn: &mut PotatoConnection,
     from_peer_arg: &str,
@@ -788,7 +793,7 @@ pub fn cmd_forward(
             );
         } else {
             println!(
-                "消息 #{} 已从 {} 转发至 {}（{}，已回读确认，新 real_id {}）",
+                "message #{} forwarded from {} to {} ({}, confirmed by reread, new real_id {})",
                 id, from_spec, to_spec, verdict, new_id
             );
         }
@@ -813,22 +818,22 @@ pub fn cmd_forward(
         );
     } else {
         for (id, _, nid) in &ok {
-            println!("✓ #{} 已转发至 {}（新 real_id {}）", id, to_spec, nid);
+            println!("✓ #{} forwarded to {} (new real_id {})", id, to_spec, nid);
         }
         println!(
-            "完成：转发 {} / {} 条{}",
+            "done: forwarded {} / {}{}",
             ok.len(),
             msg_ids.len(),
             if fails.is_empty() {
                 String::new()
             } else {
-                format!("；失败：{}", fails.join("; "))
+                format!("; failed: {}", fails.join("; "))
             }
         );
     }
     if !fails.is_empty() {
         return Err(format!(
-            "{} / {} 条转发成功；失败：{}",
+            "{} / {} forwarded; failed: {}",
             ok.len(),
             msg_ids.len(),
             fails.join("; ")

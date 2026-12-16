@@ -7,7 +7,7 @@ use crate::types;
 #[allow(unused_imports)]
 use super::*;
 
-// 12. rpc — 通用调用任意 1280 个方法
+// 12. rpc — generic call to any of the 1280 methods
 // ---------------------------------------------------------------------------
 pub fn cmd_rpc(
     conn: &mut PotatoConnection,
@@ -20,7 +20,7 @@ pub fn cmd_rpc(
         Some(c) => c,
         None => {
             return Err(format!(
-                "未知方法 '{}' —— 点号与下划线皆可，也可用 `potato schema` 查全部 1280 个",
+                "unknown method '{}' — dots and underscores both work; `potato schema` lists all 1280",
                 method
             ))
         }
@@ -29,18 +29,20 @@ pub fn cmd_rpc(
     let mut w = TLWriter::new();
     w.ctor(cid);
 
-    // peer 的写入位置（原第 7 项缺陷）：
+    // Where the peer is written (former defect #7):
     //
-    // 旧实现无脑把 --peer 写在 ctor 之后、所有 --arg 之前。但很多方法的
-    // peer 在**第 2、第 3 个参数位**，而且 TL 里 `flags:int` 必须是第一个字段。
-    // 旧写法会把 flags 挤到 peer 后面 → 参数错位 → 400。
+    // The old code always wrote --peer right after the ctor, before every --arg.
+    // Many methods put peer in the 2nd or 3rd slot, and TL `flags:int` must be
+    // the first field. The old layout shoved flags after the peer, misaligned
+    // the args, and returned 400.
     //
-    // 现在两种写法都支持：
-    //   a) 内联占位（推荐，能精确控制位置）：
-    //      --arg peer=@DemoGroup   或   --arg channel=@MyChannel
-    //      写在 --arg 序列的任意位置，就插在那一格。
-    //   b) 旧用法 --peer <x>：仅当 --arg 里没有 peer 占位符时生效，
-    //      仍然前置（对 getHistory 这类 peer 本就在首位的方法是对的）。
+    // Both forms work now:
+    //   a) Inline placeholder (preferred; position is exact):
+    //      --arg peer=@DemoGroup   or   --arg channel=@MyChannel
+    //      It is inserted at whatever slot it occupies in the --arg sequence.
+    //   b) Legacy --peer <x>: used only when no --arg is a peer placeholder.
+    //      It is still prepended (correct for methods like getHistory, where
+    //      peer is already the first field).
     let has_inline_peer = args.iter().any(|(n, _)| {
         matches!(n.as_str(), "peer" | "channel" | "user" | "from_id" | "to_peer")
     });
@@ -51,24 +53,25 @@ pub fn cmd_rpc(
         }
     }
 
-    // 参数编码支持显式类型前缀，解决「flags 要 int32、vector 要带 count」这类
-    // 扁平编码表达不了的问题（以前只能一律 int64/string，经常错位）：
+    // Args accept an explicit type prefix. That covers cases flat encoding
+    //   cannot express, such as "flags must be int32" and "a vector needs a count"
+    //   (previously everything was int64 or string, and the layout often shifted):
     //   --arg name=int:5         → int32
     //   --arg name=long:123      → int64
-    //   --arg name=0x1CB5C415:0  → 原样写构造器+int（用于空 vector 等）
+    //   --arg name=0x1CB5C415:0  → write ctor + int as-is (empty vector, etc.)
     //   --arg name=vec:1,2,3     → vector<int32>{1,2,3}
-    //   --arg name=str:hello     → TL string（显式）
-    //   --arg name=hello         → 自动：纯数字当 int32，其余当 string
+    //   --arg name=str:hello     → TL string (explicit)
+    //   --arg name=hello         → auto: pure digits are int32, anything else is string
     for (name, val) in args {
-        // 内联 peer 占位符：`--arg peer=@DemoGroup` / `--arg from_id=@Alice`
-        // 直接写成对应的 inputPeer 结构，位置就是它在 --arg 序列里的位置。
+        // Inline peer placeholder: `--arg peer=@DemoGroup` / `--arg from_id=@Alice`.
+        // Written as the matching inputPeer, at its position in the --arg sequence.
         if matches!(name.as_str(), "peer" | "channel" | "user" | "from_id" | "to_peer") {
             let p = val.trim();
             if p.is_empty() {
-                return Err(format!("--arg {} 的值不能为空", name));
+                return Err(format!("--arg {} value must not be empty", name));
             }
             let (spec, pah) = resolve_or_name(conn, p)?;
-            // 2026-11-19：原来这里 to_peer 分支与普通分支代码完全一样，纯死代码
+            // 2026-11-19: the to_peer branch was identical to the normal branch; dead code.
             write_input_peer(&mut w, &spec, pah)?;
             continue;
         }
@@ -78,79 +81,79 @@ pub fn cmd_rpc(
             match ty {
                 "int" => {
                     let n: i32 = body.trim().parse()
-                        .map_err(|_| format!("int 参数必须能解析成 i32: {}", body))?;
+                        .map_err(|_| format!("int arg must parse as i32: {}", body))?;
                     w.int(n);
                 }
                 "uint" => {
                     let n: u32 = body.trim().parse()
-                        .map_err(|_| format!("uint 参数必须能解析成 u32: {}", body))?;
+                        .map_err(|_| format!("uint arg must parse as u32: {}", body))?;
                     w.uint(n);
                 }
                 "long" | "i64" => {
                     let n: i64 = body.trim().parse()
-                        .map_err(|_| format!("long 参数必须能解析成 i64: {}", body))?;
+                        .map_err(|_| format!("long arg must parse as i64: {}", body))?;
                     w.long(n);
                 }
                 "ulong" | "u64" => {
                     let n: u64 = body.trim().parse()
-                        .map_err(|_| format!("ulong 参数必须能解析成 u64: {}", body))?;
+                        .map_err(|_| format!("ulong arg must parse as u64: {}", body))?;
                     w.ulong(n);
                 }
                 "str" | "string" => {
                     w.string(body);
                 }
                 "vec" => {
-                    // vec:1,2,3 → vector<int32>
+                    // vec:1,2,3 -> vector<int32>
                     let parts: Vec<i32> = body
                         .split(',')
                         .filter(|s| !s.trim().is_empty())
                         .map(|s| s.trim().parse::<i32>())
                         .collect::<Result<Vec<_>, _>>()
-                        .map_err(|_| format!("vec 元素必须是 i32: {}", body))?;
+                        .map_err(|_| format!("vec elements must be i32: {}", body))?;
                     w.ctor(types::C_VECTOR).int(parts.len() as i32);
                     for v in parts {
                         w.int(v);
                     }
                 }
                 "ctor" => {
-                    // ctor:0x1CB5C415 → 直接写 4 字节构造器
+                    // ctor:0x1CB5C415 -> write the 4-byte constructor as-is
                     let s = body.trim().trim_start_matches("0x").trim_start_matches("0X");
                     let c = u32::from_str_radix(s, 16)
-                        .map_err(|_| format!("ctor 必须是十六进制: {}", body))?;
+                        .map_err(|_| format!("ctor must be hexadecimal: {}", body))?;
                     w.ctor(c);
                 }
                 "raw" => {
-                    // raw:deadbeef → 原样写入任意二进制（试探复杂子结构用）
+                    // raw:deadbeef -> write arbitrary bytes as-is (for probing complex sub-structures)
                     let s = body.trim();
                     if s.len() % 2 != 0 {
-                        return Err(format!("raw 十六进制长度必须是偶数: {}", s));
+                        return Err(format!("raw hex length must be even: {}", s));
                     }
                     let mut bytes = Vec::with_capacity(s.len() / 2);
                     let cs: Vec<char> = s.chars().collect();
                     for i in (0..cs.len()).step_by(2) {
                         let hi = cs[i].to_digit(16)
-                            .ok_or_else(|| format!("非法十六进制字符: {}", cs[i]))?;
+                            .ok_or_else(|| format!("invalid hex character: {}", cs[i]))?;
                         let lo = cs[i + 1].to_digit(16)
-                            .ok_or_else(|| format!("非法十六进制字符: {}", cs[i + 1]))?;
+                            .ok_or_else(|| format!("invalid hex character: {}", cs[i + 1]))?;
                         bytes.push(((hi << 4) | lo) as u8);
                     }
                     w.buf.extend_from_slice(&bytes);
                 }
                 "bool" => {
-                    // 按 Potato 的 boolTrue/boolFalse 构造器写
+                    // Write Potato's boolTrue / boolFalse constructors.
                     let t = body.trim().to_lowercase();
                     let c = if t == "true" || t == "1" { types::C_BOOL_TRUE } else { types::C_BOOL_FALSE };
                     w.ctor(c);
                 }
                 _ => {
-                    // 没识别的前缀 —— 当成整段字符串，保持向后兼容
+                    // Unrecognized prefix: treat the whole token as a string, for compatibility.
                     w.string(raw);
                 }
             }
             continue;
         }
 
-        // 无前缀：纯数字 -> int32（大多数 flags 都是 int32），其余 -> TL string
+        // No prefix: pure digits -> int32 (most flags are int32), otherwise TL string.
         if let Ok(n) = raw.parse::<i32>() {
             w.int(n);
         } else if let Ok(n) = raw.parse::<i64>() {

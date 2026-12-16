@@ -9,7 +9,7 @@ use crate::types;
 use super::*;
 
 // ---------------------------------------------------------------------------
-// 11. watch — 实时轮询监听新消息
+// 11. watch — poll for new messages
 // ---------------------------------------------------------------------------
 pub fn cmd_watch(
     conn: &mut PotatoConnection,
@@ -44,11 +44,11 @@ pub fn cmd_watch(
         Ok((msgs, names))
     }
 
-    // 防撤回/编辑对照，设计见 docs/06-msglog-antirevoke.md：
-    // 以前用 (id,date,text64,len) 复合键去重 —— 编辑过的消息被当「新消息」刷出且看不出原文。
-    // 现在按 real_id 聚合：新 id = 新消息；同 id 文本变 = 编辑事件（旧→新）；
-    // 上轮窗口有、本轮窗口内缺 = 疑似撤回（带最后已知内容）。
-    // --log：新消息落日志第一版、编辑落新版本（append-only 版本史）。
+    // Anti-revoke / edit tracking; design in docs/06-msglog-antirevoke.md:
+    // The old composite key (id,date,text64,len) treated an edit as a new message and hid the original text.
+    // Aggregate by real_id: a new id is a new message; the same id with changed text is an edit (old -> new);
+    // present in the previous window but missing from this one is a suspected revoke (with the last known content).
+    // --log: a new message writes version 1; an edit appends a new version (append-only history).
     let mut known_ids: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
     let mut prev_window: Option<(
         std::collections::HashSet<u32>,
@@ -69,13 +69,13 @@ pub fn cmd_watch(
         }
         Err(e) => {
             if !as_json {
-                eprintln!("seed failed: {}（循环内会重试）", e);
+                eprintln!("seed failed: {} (will retry inside the loop)", e);
             }
         }
     }
 
-    // JSON 模式也要有启动头 —— 否则 AI 无法确认「已经开始监听」，
-    // 只会看到一段空白然后以为命令没跑起来。
+    // JSON mode still needs a startup header — otherwise a caller cannot tell that watching has started
+    // and may treat the blank output as a command that never ran.
     if as_json {
         println!(
             "{{\"event\":\"watching\",\"peer\":\"{}\",\"seeded\":{},\"interval\":{},\"timeout\":{},\"from\":{}}}",
@@ -98,7 +98,7 @@ pub fn cmd_watch(
     let start = SystemTime::now();
     while SystemTime::now().duration_since(start).unwrap().as_secs_f64() < timeout_secs {
         std::thread::sleep(std::time::Duration::from_millis((interval_secs * 1000.0) as u64));
-        // 播种失败时先补播种，成功前不把历史当新消息
+        // If seeding failed, seed again before treating history as new messages
         if !seeded {
             match fetch(conn, &spec, access_hash, limit) {
                 Ok((msgs, _)) => {
@@ -120,27 +120,27 @@ pub fn cmd_watch(
                     msgs.iter().map(|m| m.real_id).collect();
                 let cur_floor = msgs.iter().map(|m| m.real_id).min().unwrap_or(0);
 
-                // 分类：新消息 / 编辑（编辑 = 同 id 文本变化）；--log 顺带落盘
+                // Classify: new message / edit (an edit is the same id with changed text); --log also persists it
                 let mut fresh: Vec<&types::MessageItem> = Vec::new();
                 let mut edited: Vec<(String, &types::MessageItem)> = Vec::new();
                 for m in &msgs {
                     match known_ids.get(&m.real_id) {
                         Some(old) if old.trim() != m.text.trim() => {
                             if log_enabled {
-                                let _ = log_message(&spec, m); // 编辑落新版本
+                                let _ = log_message(&spec, m); // an edit appends a new version
                             }
                             edited.push((old.clone(), m));
                         }
                         Some(_) => {}
                         None => {
                             if log_enabled {
-                                let _ = log_message(&spec, m); // 新消息落第一版
+                                let _ = log_message(&spec, m); // a new message writes version 1
                             }
                             fresh.push(m);
                         }
                     }
                 }
-                // 撤回推断：上轮窗口有、本轮窗口内缺（首轮无基线不判）
+                // Revoke inference: in the previous window but missing from this one (no judgment on the first round, which has no baseline)
                 let mut deleted: Vec<types::MessageItem> = Vec::new();
                 if let Some((prev_ids, prev_msgs)) = &prev_window {
                     for id in prev_ids {
@@ -152,7 +152,7 @@ pub fn cmd_watch(
                     }
                 }
                 deleted.sort_by_key(|m| std::cmp::Reverse(m.real_id));
-                // 更新基线
+                // Update the baseline
                 for m in &msgs {
                     known_ids.insert(m.real_id, m.text.clone());
                 }
@@ -161,7 +161,7 @@ pub fn cmd_watch(
                     msgs.iter().map(|m| (m.real_id, m.clone())).collect(),
                 ));
 
-                // --from 过滤：只报指定发送者的事件
+                // --from filter: report events only from the given sender
                 if let Some(f) = from_filter {
                     fresh.retain(|m| m.from_id == f);
                     edited.retain(|(_, m)| m.from_id == f);
@@ -223,9 +223,9 @@ pub fn cmd_watch(
                     } else {
                         println!("=== {} edited ===", edited.len());
                         for (old, m) in &edited {
-                            println!("[{}] 已编辑 from:{}", m.real_id, human_from_id(&names, m.from_id));
-                            println!("    旧: {}", old.replace('\n', " / "));
-                            println!("    新: {}", m.text.replace('\n', " / "));
+                            println!("[{}] edited from:{}", m.real_id, human_from_id(&names, m.from_id));
+                            println!("    old: {}", old.replace('\n', " / "));
+                            println!("    new: {}", m.text.replace('\n', " / "));
                         }
                     }
                 }
@@ -241,10 +241,10 @@ pub fn cmd_watch(
                             );
                         }
                     } else {
-                        println!("=== {} deleted（疑似撤回，内容为最后已知版本）===", deleted.len());
+                        println!("=== {} deleted (suspected revoke; content is the last known version) ===", deleted.len());
                         for m in &deleted {
                             println!(
-                                "[{}] 疑似撤回 from:{} {}",
+                                "[{}] suspected revoke from:{} {}",
                                 m.real_id,
                                 human_from_id(&names, m.from_id),
                                 format_ts(m.date_unix)
@@ -265,11 +265,11 @@ pub fn cmd_watch(
 }
 
 
-/// daemon 主循环进度（unix 秒）。看门线程据此判定卡死并自退。
+/// Daemon main-loop progress (unix seconds). The watchdog uses this to detect a stall and exit.
 pub static DAEMON_PROGRESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// daemon 启动阶段日志：启动期卡死时能看出卡在哪一步。
-/// 每次 daemon 启动截断重写，正常进入主循环后只剩 4~5 行，不会膨胀。
+/// Daemon startup phase log: shows which step hung during startup.
+/// Truncated and rewritten on each start; once the main loop is running only 4-5 lines remain.
 fn phase_path() -> Option<std::path::PathBuf> {
     let p = crate::config::data_dir()?;
     std::fs::create_dir_all(&p).ok()?;
@@ -299,7 +299,7 @@ pub(super) fn epoch_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// daemon 看门线程：主循环 180 秒无进展就自退（退出码 2），由外部守护进程重启。
+/// Daemon watchdog: if the main loop makes no progress for 180 seconds, exit (code 2) so an external supervisor can restart it.
 #[allow(dead_code)]
 pub fn arm_daemon_watchdog() {
     spawn_daemon_watchdog();
@@ -309,14 +309,14 @@ fn spawn_daemon_watchdog() {
     use std::sync::atomic::{AtomicBool, Ordering};
     static ARMED: AtomicBool = AtomicBool::new(false);
     if ARMED.swap(true, Ordering::SeqCst) {
-        return; // 已武装过，避免重复线程
+        return; // already armed; do not spawn a second thread
     }
     DAEMON_PROGRESS.store(epoch_now(), Ordering::Relaxed);
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(30));
         let last = DAEMON_PROGRESS.load(Ordering::Relaxed);
         if epoch_now().saturating_sub(last) > 180 {
-            eprintln!("[daemon] 主循环 180 秒无进展（疑似卡死），主动退出以便自愈");
+            eprintln!("[daemon] main loop made no progress for 180s (suspected stall); exiting so it can recover");
             std::process::exit(2);
         }
     });
@@ -384,10 +384,10 @@ fn drain_daemon_rpc(
     }
 }
 
-/// 墙钟计时的等待循环：
-/// 1) 用 `Instant::now()` 严格按墙钟计量剩余等待时间；`poll_updates` 在断连（10053/10054）
-///    微秒级返错时补睡剩余时间片，彻底杜绝 100% CPU 热循环；
-/// 2) 期间每 ~150ms 检查一次本机 `daemon_rpc` 队列，让短命令复用 daemon 单连接执行（<100ms 零互踢）。
+/// Wall-clock wait loop:
+/// 1) Measure the remaining wait with `Instant::now()`. If `poll_updates` returns an error in microseconds
+///    on disconnect (10053/10054), sleep the rest of the slice so a 100% CPU spin cannot happen.
+/// 2) About every 150ms, drain the local `daemon_rpc` queue so short commands reuse the daemon's single connection (<100ms, no session kick).
 fn sleep_with_activities(
     conn: &mut PotatoConnection,
     secs: f64,
@@ -419,7 +419,7 @@ fn sleep_with_activities(
                 let _ = record_activities(&acts);
             }
         }
-        // 关键：socket 异常导致 poll_updates 瞬间返回 Err 时，必须补睡剩余时间片防 100% CPU 空转
+        // If a socket error makes poll_updates return Err immediately, sleep the rest of the slice to avoid a 100% CPU spin
         if poll_res.is_err() {
             let spent = t0.elapsed();
             if spent < slice {
@@ -431,9 +431,9 @@ fn sleep_with_activities(
 }
 
 
-/// 有变化的会话再拉最近几条，去重后输出（支持 --from 过滤）。
-/// watch --all 与 daemon 共用的轮询核心（防屎山：单一实现，两种入口）。
-/// deadline=None 表示常驻不退出；daemon_mode=true 时不打印消息、每轮写 daemon.json 状态。
+/// For dialogs that changed, fetch the latest messages, dedupe, and print (supports --from).
+/// Shared poll core for watch --all and the daemon (one implementation, two entry points).
+/// deadline=None runs forever; daemon_mode=true does not print messages and writes daemon.json each round.
 fn watch_all_core(
     conn: &mut PotatoConnection,
     limit: i32,
@@ -446,31 +446,31 @@ fn watch_all_core(
     sweep_every: u32,
     boss_ids: &[u32],
 ) -> Result<(), String> {
-    // 顶层 dialog_snapshot（revoke --all / daemon 巡检 / watch --all 共用同一实现）
+    // Top-level dialog_snapshot (shared by revoke --all, the daemon sweep, and watch --all)
 
-    // 去重键必须带 peer —— real_id 在不同会话里会撞
+    // The dedup key must include the peer — real_id collides across dialogs
     fn key_all(ptype: &str, id: u32, m: &types::MessageItem) -> (String, u32, u32, u32, usize) {
         (ptype.to_string(), id, m.real_id, m.date_unix, m.text.len())
     }
 
     let mut seen: std::collections::HashSet<(String, u32, u32, u32, usize)> =
         std::collections::HashSet::new();
-    // 每会话消息水位：daemon/watch 重启后首轮把整个窗口当新消息刷出
-    // → feed 误报新发言、msglog 版本数虚增。u32::MAX = 尚未初始化。
-    // 水位 = (date, real_id)：同一秒连发多条时只按 date 比较会吞掉第二条（实测踩过）
+    // Per-dialog message watermark: after a daemon/watch restart the first round used to
+    // treat the whole window as new, which false-posted the feed and inflated msglog versions. u32::MAX = not initialized.
+    // Watermark = (date, real_id): comparing date alone drops a second message sent in the same second (seen in practice)
     let mut watermarks: std::collections::HashMap<String, (u32, u32)> = std::collections::HashMap::new();
     let mut ah_map: std::collections::HashMap<(&'static str, u32), u64> =
         std::collections::HashMap::new();
     let mut nm_map: std::collections::HashMap<(&'static str, u32), String> =
         std::collections::HashMap::new();
     let mut tops: std::collections::HashMap<(String, u32), u32> = std::collections::HashMap::new();
-    // 2026-11-19 修：播种失败时 tops 为空 → 第一次轮询所有会话的 top 都「变了」，
-    // 整个会话列表的历史全被当新消息刷出。失败后循环内重试播种。
+    // 2026-11-19: a failed seed left tops empty, so the first poll saw every dialog top as changed
+    // and dumped the whole history as new messages. Retry seeding inside the loop after a failure.
     let mut seeded = false;
 
-    // 启动播种：若启用了 --log 且本地已有 msglog，按 msglog 最大 real_id 播种 tops，
-    // 而不是盲目塞进服务端当前 top_message —— 否则停机期间到达的消息在重启后会因
-    // `d.top_message == old_top` 被永久跳过，直到该群再发下一条消息才被顺带补采（2026-11-27 事故）。
+    // Startup seed: if --log is on and a local msglog exists, seed tops from the max msglog real_id
+    // instead of the server's current top_message. Otherwise messages that arrived while stopped
+    // are skipped forever once `d.top_message == old_top`, until that chat sends one more message (2026-11-27 incident).
     let seed_top_for = |d: &types::DialogItem| -> u32 {
         if log_enabled {
             let spec = format!("{}_{}", d.ptype, d.peer_id);
@@ -494,13 +494,13 @@ fn watch_all_core(
         }
         Err(e) => {
             if !as_json {
-                eprintln!("seed failed: {}（循环内会重试）", e);
+                eprintln!("seed failed: {} (will retry inside the loop)", e);
             }
         }
     }
 
     if daemon_mode {
-        // daemon 静默启动：状态看 daemon.json，不往 stdout 喷（隐藏窗口里没人看）
+        // The daemon starts quietly: status lives in daemon.json, not stdout (nothing reads a hidden window)
     } else if as_json {
         println!(
             "{{\"event\":\"watching_all\",\"dialogs\":{},\"interval\":{},\"timeout\":{},\"from\":{}}}",
@@ -511,7 +511,7 @@ fn watch_all_core(
         );
     } else {
         println!(
-            "=== watching all dialogs ({} 个会话, interval {}s, timeout {}s) ===",
+            "=== watching all dialogs ({} dialogs, interval {}s, timeout {}s) ===",
             tops.len(),
             interval_secs,
             deadline.unwrap_or(0.0)
@@ -521,16 +521,16 @@ fn watch_all_core(
     let start = SystemTime::now();
     let mut logged_total = 0usize;
     let mut sweep_counter = 0u32;
-    // peers.json（会话名映射）周期刷新：daemon 启动时写一次，此后每 30 分钟补一次，
-    // 新建群/新好友可即时显示可读会话名
+    // Periodic peers.json (dialog name map) refresh: once at daemon start, then every 30 minutes,
+    // so a new group or friend gets a readable name promptly
     let mut last_peers_write = if daemon_mode { epoch_now() } else { 0 };
     const PEERS_REFRESH_SECS: u64 = 1800;
-    // 连接自愈：快照连续失败 N 次 → 重连（旧连接可能已被服务端/代理半关，
-    // 表现为 CPU 空转 + daemon.json 停更）
+    // Connection recovery: after N consecutive snapshot failures, reconnect. The old connection
+    // may have been half-closed by the server or proxy, which shows up as a CPU spin and a stale daemon.json.
     let mut snap_fails: u32 = 0;
     const SNAP_FAIL_RECONNECT: u32 = 4;
     let status_path = crate::config::data_dir().map(|p| p.join("daemon.json"));
-    // daemon 模式启用本机 127.0.0.1 单连接复用 RPC，让 send/history 复用常驻连接、零互踢
+    // Daemon mode serves local 127.0.0.1 single-connection RPC so send/history reuse the resident connection with no session kick
     let rpc_rx = if daemon_mode {
         crate::daemon_rpc::start_server()
     } else {
@@ -546,13 +546,13 @@ fn watch_all_core(
         if daemon_mode && epoch_now().saturating_sub(last_peers_write) >= PEERS_REFRESH_SECS {
             last_peers_write = epoch_now();
             match write_peers_json(conn) {
-                Ok(n) => println!("[daemon] peers.json 周期刷新：{} 个会话", n),
-                Err(e) => eprintln!("[daemon] peers.json 刷新失败: {}", e),
+                Ok(n) => println!("[daemon] peers.json periodic refresh: {} dialogs", n),
+                Err(e) => eprintln!("[daemon] peers.json refresh failed: {}", e),
             }
         }
-        // 等下一轮；期间顺带收服务端推送的 typing/upload 并服务本机单连接 RPC
+        // Wait for the next round; meanwhile accept server typing/upload pushes and serve local single-connection RPC
         sleep_with_activities(conn, interval_secs, rpc_rx.as_ref());
-        // 播种失败时先补播种（拿各会话 top 基线），成功前不报新消息
+        // If seeding failed, seed again (per-dialog top baseline) before reporting new messages
         if !seeded {
             match dialog_snapshot(conn) {
                 Ok((items, ah, nm)) => {
@@ -575,15 +575,15 @@ fn watch_all_core(
                 snap_fails += 1;
                 if !as_json || daemon_mode {
                     eprintln!(
-                        "[daemon] 快照失败 {}/{}: {}",
+                        "[daemon] snapshot failed {}/{}: {}",
                         snap_fails, SNAP_FAIL_RECONNECT, e
                     );
                 }
                 if snap_fails >= SNAP_FAIL_RECONNECT {
                     snap_fails = 0;
-                    eprintln!("[daemon] 连续快照失败，重连 DC 后重试");
+                    eprintln!("[daemon] consecutive snapshot failures; reconnecting to the DC and retrying");
                     if let Err(re) = conn.reconnect_full(15) {
-                        eprintln!("[daemon] 重连失败（下轮再试）: {}", re);
+                        eprintln!("[daemon] reconnect failed (will retry next round): {}", re);
                         std::thread::sleep(std::time::Duration::from_secs(5));
                     }
                 }
@@ -609,12 +609,12 @@ fn watch_all_core(
             let chat_name = nm_map.get(&(d.ptype, d.peer_id)).cloned().unwrap_or_default();
             let mut fresh: Vec<types::MessageItem> = Vec::new();
             let mut names: std::collections::HashMap<(&str, u32), String> = std::collections::HashMap::new();
-            // 首次见到该会话：水位取自 msglog 最新 (date, real_id)（跨进程重启保留）；
-            // 无日志 = 首跑 → 水位取当前窗口最大（历史全算基线，不报）。
+            // First time seeing this dialog: the watermark comes from the latest msglog (date, real_id), which survives a process restart.
+            // No log means a first run: the watermark is the max of the current window (history is baseline and is not reported).
             let wm = watermarks.entry(spec.clone()).or_insert((u32::MAX, 0));
             let first_run = *wm == (u32::MAX, 0);
             if first_run {
-                // 先用 msglog 恢复；恢复不到就置 (0,0)，由第一页最大值兜底（历史全算基线，见循环内）
+                // Restore from msglog first; if that fails, set (0,0) and let the first page max be the baseline (history is baseline; see the loop)
                 *wm = read_peer_log(&spec)
                     .ok()
                     .and_then(|l| l.values().map(|e| (e.date, e.real_id)).max())
@@ -622,13 +622,13 @@ fn watch_all_core(
             }
             let mut wm_date = wm.0;
             let mut wm_rid = wm.1;
-            // 回读水位之后的全部消息（分页，到水位为止，上限 100 页=2000 条）：停机积压不再丢历史
+            // Read back every message after the watermark (paged, stop at the watermark, cap 100 pages = 2000 messages) so downtime backlog is not dropped
             {
                 let mut page_offset = 0i32;
                 let mut pages = 0u32;
                 loop {
-                    // 每页报一次进展：极端积压（36 会话×10 页）单轮可能逼近 180s 看门阈值，
-                    // 不刷新会被误判"无进展"而自退，形成反复重启
+                    // Report progress on every page: a heavy backlog (36 dialogs x 10 pages) can approach the 180s watchdog,
+                    // and without a refresh it is treated as "no progress", exits, and restart-loops
                     DAEMON_PROGRESS.store(epoch_now(), std::sync::atomic::Ordering::Relaxed);
                     let mut w2 = TLWriter::new();
                     w2.ctor(schema::find_ctor("messages.getHistory").unwrap());
@@ -651,7 +651,7 @@ fn watch_all_core(
                         Err(_) => break,
                     };
                     if page.is_empty() {
-                        // 首跑且没日志：恢复哨兵 (MAX,0)，下轮重新判定首跑
+                        // First run with no log: restore the (MAX, 0) sentinel so the next round is judged as a first run again
                         if first_run && *wm == (0, 0) {
                             *wm = (u32::MAX, 0);
                         }
@@ -661,7 +661,7 @@ fn watch_all_core(
                         names.insert(k, v);
                     }
                     if first_run && *wm == (0, 0) {
-                        // 无 msglog 的首跑：以第一页最大 (date, real_id) 为基线（历史不报）
+                        // First run with no msglog: the baseline is the first page max (date, real_id) (history is not reported)
                         if let Some(mx) = page.iter().map(|m| (m.date_unix, m.real_id)).max() {
                             *wm = mx;
                             wm_date = mx.0;
@@ -674,7 +674,7 @@ fn watch_all_core(
                             continue;
                         }
                         if (m.date_unix, m.real_id) <= (wm_date, wm_rid) {
-                            continue; // 历史/基线：不报、不入日志、不进 feed
+                            continue; // history/baseline: do not report, log, or feed
                         }
                         fresh.push(m.clone());
                     }
@@ -688,21 +688,21 @@ fn watch_all_core(
                     }
                 }
             }
-            // 按时间序消费：分页从新到旧拉回，排序后 msglog/feed 恢复自然时序
+            // Consume in time order: pages arrive newest-first; sorting restores natural order in msglog and the feed
             fresh.sort_by_key(|m| (m.date_unix, m.real_id));
-            // 推进水位（报过的最大 (date, real_id)）
+            // Advance the watermark to the max reported (date, real_id)
             if let Some(mx) = fresh.iter().map(|m| (m.date_unix, m.real_id)).max() {
                 if mx > *wm {
                     *wm = mx;
                 }
             }
-            // --log：新消息落日志（watch --all 不做事件检测，设计见 docs/06-msglog-antirevoke.md）
+            // --log: persist new messages (watch --all does not detect events; see docs/06-msglog-antirevoke.md)
             if log_enabled {
                 for m in &fresh {
                     if log_message(&spec, m).is_ok() {
                         logged_total += 1;
                     }
-                    // 关注发送者实时流：daemon 采集时顺带追加（本地秒读，零网络）
+                    // Watched-sender live feed: appended while the daemon collects (local append, no network)
                     if boss_ids.contains(&m.from_id) {
                         let from_name = name_of(&names, "user", m.from_id).unwrap_or("");
                         let _ = append_feed(&spec, &chat_name, from_name, m);
@@ -716,7 +716,7 @@ fn watch_all_core(
                 continue;
             }
             if daemon_mode {
-                continue; // daemon 不打印，只落日志
+                continue; // the daemon does not print; it only writes the log
             }
             if as_json {
                 for m in &fresh {
@@ -733,7 +733,7 @@ fn watch_all_core(
                     );
                 }
             } else {
-                println!("=== 【{}】{} new message(s) ===", chat_name, fresh.len());
+                println!("=== [{}] {} new message(s) ===", chat_name, fresh.len());
                 for m in &fresh {
                     println!(
                         "[{}] {}  {}  from:{}",
@@ -747,7 +747,7 @@ fn watch_all_core(
                 }
             }
         }
-        // daemon 模式：每轮写状态文件（证明进程活着、采集在推进）
+        // Daemon mode: write the status file each round (proves the process is alive and collection is advancing)
         if daemon_mode {
             if let Some(p) = &status_path {
                 let status = format!(
@@ -765,14 +765,14 @@ fn watch_all_core(
                 );
                 let _ = std::fs::write(p, status);
             }
-            // 定期巡检：自动发现撤回/编辑 → events.jsonl（被动发现的最后一环）
-            // 窗口 100 条：日志有而窗口外的更早撤回探不到，窗口越大覆盖越久
+            // Periodic sweep: detect revokes and edits into events.jsonl (the last step of passive discovery).
+            // Window of 100: an earlier revoke outside the window is invisible; a larger window covers a longer span.
             sweep_counter += 1;
             if sweep_every > 0 && sweep_counter >= sweep_every {
                 sweep_counter = 0;
                 match sweep_revoke_events(conn, 100) {
                     Ok(n) if n > 0 => {
-                        eprintln!("sweep: 发现 {} 个新的撤回/编辑事件（见 events.jsonl）", n)
+                        eprintln!("sweep: found {} new revoke/edit event(s) (see events.jsonl)", n)
                     }
                     Ok(_) => {}
                     Err(e) => eprintln!("sweep error: {}", e),
@@ -783,7 +783,7 @@ fn watch_all_core(
     Ok(())
 }
 
-/// watch --all：轮询 getDialogs，监视所有会话的 top_message 变化（临时人工监听）。
+/// watch --all: poll getDialogs and watch top_message changes across every dialog (temporary manual watch).
 pub fn cmd_watch_all(
     conn: &mut PotatoConnection,
     limit: i32,
@@ -807,13 +807,13 @@ pub fn cmd_watch_all(
     )
 }
 
-/// daemon —— 被动防撤回的常驻采集进程（设计见 docs/06-msglog-antirevoke.md）：
-/// 无限轮询所有会话，新消息全部落本地日志（防撤回基线）；不打印消息，
-/// 每轮把状态写进 <data_dir>/daemon.json；
-/// 每 sweep_every 轮自动巡检一次撤回/编辑，发现即写 events.jsonl。
-/// 进程被杀随时安全（append-only 日志崩溃无损）；重启即恢复采集。
-/// 防双实例：daemon.json 里的 pid 还活着就直接退出（MTProto 双实例抢同一
-/// authkey 会互踢导致轮询报错，开机自启+手动启动并存必须挡掉）。
+/// daemon — resident collector for passive anti-revoke (design in docs/06-msglog-antirevoke.md):
+/// Polls every dialog forever and writes every new message to the local log (the anti-revoke baseline); it does not print messages.
+/// Each round writes status to <data_dir>/daemon.json.
+/// Every sweep_every rounds it scans for revokes and edits and appends findings to events.jsonl.
+/// Safe to kill at any time (an append-only log survives a crash); a restart resumes collection.
+/// Single-instance guard: if the pid in daemon.json is still alive, exit immediately. Two MTProto
+/// instances sharing one authkey kick each other and polling errors, so boot autostart plus a manual start must be blocked.
 pub fn cmd_daemon(
     conn: &mut PotatoConnection,
     interval_secs: f64,
@@ -823,14 +823,14 @@ pub fn cmd_daemon(
     let status_path = crate::config::data_dir().map(|p| p.join("daemon.json"));
     if let Some(p) = &status_path {
         if let Ok(content) = std::fs::read_to_string(p) {
-            // 极简提取 "pid":N
+            // Minimal extraction of "pid":N
             if let Some(pos) = content.find("\"pid\":") {
                 let rest = &content[pos + 6..];
                 let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
                 if let Ok(old_pid) = rest[..end].parse::<u32>() {
                     if old_pid != std::process::id() && process_alive(old_pid) {
                         return Err(format!(
-                            "已有 daemon 在运行（pid {}，见 daemon.json）。请先停止旧进程再启动。",
+                            "a daemon is already running (pid {}, see daemon.json). Stop the old process before starting another.",
                             old_pid
                         ));
                     }
@@ -838,18 +838,18 @@ pub fn cmd_daemon(
             }
         }
     }
-    daemon_phase("cmd_daemon: 实例守卫通过");
+    daemon_phase("cmd_daemon: instance guard passed");
     spawn_daemon_watchdog();
-    // 会话名映射：daemon 启动时写一次 peers.json，供外部工具显示可读会话名
+    // Dialog name map: write peers.json once at daemon start so external tools can show readable names
     match write_peers_json(conn) {
-        Ok(n) => println!("[daemon] 会话名映射已刷新：{} 个会话 → peers.json", n),
-        Err(e) => eprintln!("[daemon] 写 peers.json 失败（不影响采集）: {}", e),
+        Ok(n) => println!("[daemon] dialog name map refreshed: {} dialogs -> peers.json", n),
+        Err(e) => eprintln!("[daemon] failed to write peers.json (collection continues): {}", e),
     }
-    daemon_phase("cmd_daemon: peers.json 已写，进入主循环");
+    daemon_phase("cmd_daemon: peers.json written, entering main loop");
     watch_all_core(conn, 20, interval_secs, None, true, None, false, true, sweep_every, watch_ids)
 }
 
-/// 跨平台检查进程是否存活。
+/// Cross-platform check that a process is still alive.
 fn process_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
@@ -857,7 +857,7 @@ fn process_alive(pid: u32) -> bool {
             .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
             .output();
         match out {
-            // 必须同时匹配镜像名与 pid：只看 pid 会被系统复用的无关进程骗过
+            // Match both the image name and the pid: pid alone can be fooled by an unrelated process that reused the id
             Ok(o) => {
                 let text = String::from_utf8_lossy(&o.stdout).to_lowercase();
                 let exe_name = std::env::current_exe()

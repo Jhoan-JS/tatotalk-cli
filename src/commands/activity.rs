@@ -9,14 +9,14 @@ use crate::types;
 #[allow(unused_imports)]
 use super::*;
 
-/// 实时状态文件：<data_dir>/typing.json（一行一事件，保留最近 180 秒）。
+/// Live status file: <data_dir>/typing.json (one event per line, last 180 seconds kept).
 pub fn typing_state_path() -> Option<std::path::PathBuf> {
     crate::config::data_dir().map(|p| p.join("typing.json"))
 }
 
-/// 记录一条实时状态（对方正在输入 / 正在上传文件）。
+/// Record one live status event (peer is typing / uploading a file).
 pub fn record_activities(acts: &[types::Activity]) -> Result<(), String> {
-    let path = typing_state_path().ok_or("无法定位数据目录（请设置 TATOTALK_HOME）")?;
+    let path = typing_state_path().ok_or("cannot locate data directory (set TATOTALK_HOME)")?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).ok();
     }
@@ -24,7 +24,7 @@ pub fn record_activities(acts: &[types::Activity]) -> Result<(), String> {
     let mut lines: Vec<String> = Vec::new();
     if let Ok(old) = fs::read_to_string(&path) {
         for line in old.lines() {
-            // 滚动窗口：只保留最近 180 秒
+            // Rolling window: keep only the last 180 seconds
             let ts = line
                 .find("\"ts\":")
                 .and_then(|i| {
@@ -44,10 +44,10 @@ pub fn record_activities(acts: &[types::Activity]) -> Result<(), String> {
             now, a.kind, a.user_id, a.chat_id
         ));
     }
-    fs::write(&path, lines.join("\n") + "\n").map_err(|e| format!("写 typing.json 失败: {}", e))
+    fs::write(&path, lines.join("\n") + "\n").map_err(|e| format!("failed to write typing.json: {}", e))
 }
 
-/// 诊断：记录收到的 updates 包（ctor + 时间，滚动最近 300 行）→ <data_dir>/updates-log.jsonl
+/// Diagnostic: log received updates packets (ctor + time, rolling last 300 lines) to <data_dir>/updates-log.jsonl
 pub(super) fn record_update_raws(raws: &[Vec<u8>]) {
     let path = match crate::config::data_dir() {
         Some(d) => d.join("updates-log.jsonl"),
@@ -63,7 +63,7 @@ pub(super) fn record_update_raws(raws: &[Vec<u8>]) {
         } else {
             0
         };
-        // 容器包再往里看一层，记录第一个内层 update 类型
+        // For a container packet, look one level deeper and record the first inner update type
         let inner = if (ctor == 0x74AE4240 || ctor == 0x78D4DEC1) && raw.len() >= 16 {
             let off = if ctor == 0x74AE4240 { 12 } else { 4 };
             u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
@@ -81,7 +81,7 @@ pub(super) fn record_update_raws(raws: &[Vec<u8>]) {
     }
     let _ = fs::write(&path, lines.join("\n") + "\n");
 
-    // 原始包 hex dump（滚动最近 30 条）：用于逆向 draft/typing 等未知结构
+    // Raw packet hex dump (rolling last 30 entries): for reversing unknown structures such as draft/typing
     let hex_path = match crate::config::data_dir() {
         Some(d) => d.join("updates-raw.log"),
         None => return,
@@ -100,9 +100,9 @@ pub(super) fn record_update_raws(raws: &[Vec<u8>]) {
 }
 
 
-/// 记录草稿同步事件（对方正在输入的内容）→ typing.json。
+/// Record draft-sync events (text the peer is typing) to typing.json.
 pub fn record_draft(peer_spec: &str, peer_id: u32, text: &str) -> Result<(), String> {
-    let path = typing_state_path().ok_or("无法定位数据目录（请设置 TATOTALK_HOME）")?;
+    let path = typing_state_path().ok_or("cannot locate data directory (set TATOTALK_HOME)")?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).ok();
     }
@@ -124,8 +124,8 @@ pub fn record_draft(peer_spec: &str, peer_id: u32, text: &str) -> Result<(), Str
         }
     }
     let kind = if text.trim().is_empty() { "draft_clear" } else { "draft" };
-    // 同时写 peer（channel_20000001 / user_10000001）与 chat_id：
-    // 供外部消费方精确匹配（区分私聊/群聊）。
+    // Write both peer (channel_20000001 / user_10000001) and chat_id
+    // so external consumers can match exactly (private chat vs group).
     lines.push(format!(
         "{{\"ts\":{},\"kind\":\"{}\",\"peer\":\"{}\",\"user_id\":0,\"chat_id\":{},\"text\":\"{}\"}}",
         now,
@@ -134,11 +134,11 @@ pub fn record_draft(peer_spec: &str, peer_id: u32, text: &str) -> Result<(), Str
         peer_id,
         json_escape(&trim_msg_trailing(text))
     ));
-    fs::write(&path, lines.join("\n") + "\n").map_err(|e| format!("写 typing.json 失败: {}", e))
+    fs::write(&path, lines.join("\n") + "\n").map_err(|e| format!("failed to write typing.json: {}", e))
 }
 
-/// 把当前所有会话的「名称映射」写到 <data_dir>/peers.json，供外部消费方显示可读会话名。
-/// 返回写入的会话数。
+/// Write the current dialog name map to <data_dir>/peers.json so external consumers can show readable names.
+/// Returns the number of dialogs written.
 pub fn write_peers_json(conn: &mut PotatoConnection) -> Result<usize, String> {
     let raw = conn.invoke(&build_get_dialogs_req(200))?;
     let (items, entities) = types::parse_dialogs_full(&raw)?;
@@ -153,15 +153,15 @@ pub fn write_peers_json(conn: &mut PotatoConnection) -> Result<usize, String> {
         lines.push(format!("\"{}\":\"{}\"", json_escape(&spec), json_escape(&name)));
     }
     let Some(dir) = typing_state_path().and_then(|p| p.parent().map(|d| d.to_path_buf())) else {
-        return Err("无法定位数据目录（请设置 TATOTALK_HOME）".to_string());
+        return Err("cannot locate data directory (set TATOTALK_HOME)".to_string());
     };
     let path = dir.join("peers.json");
     fs::write(&path, format!("{{{}}}\n", lines.join(",")))
-        .map_err(|e| format!("写 peers.json 失败: {}", e))?;
+        .map_err(|e| format!("failed to write peers.json: {}", e))?;
     Ok(items.len())
 }
 
-/// typing —— 广播「我正在输入 / 我正在上传文件」状态（也可用来测试对方端能否收到）。
+/// typing — broadcast "I am typing / I am uploading a file" (also used to test whether the peer receives it).
 pub fn cmd_typing(conn: &mut PotatoConnection, peer_arg: &str, upload: bool, as_json: bool) -> Result<(), String> {
     let (spec, access_hash) = resolve_or_name(conn, peer_arg)?;
     let mut w = TLWriter::new();
@@ -176,35 +176,35 @@ pub fn cmd_typing(conn: &mut PotatoConnection, peer_arg: &str, upload: bool, as_
         w.ctor(0x16BF744E);
     }
     let raw = conn.invoke(&w.build())?;
-    let verdict = types::judge_response(&raw, "设置输入状态")?;
+    let verdict = types::judge_response(&raw, "set typing status")?;
     if as_json {
         println!("{{\"status\":\"ok\",\"action\":\"{}\",\"detail\":\"{}\"}}",
             if upload { "upload_document" } else { "typing" }, verdict);
     } else {
-        println!("✓ 已广播{}：{}", if upload { "正在上传文件" } else { "正在输入" }, verdict);
+        println!("✓ broadcast {}: {}", if upload { "uploading a file" } else { "typing" }, verdict);
     }
     Ok(())
 }
 
-/// diff —— 用 updates.getDifference 拉增量（服务端保留 pts，只返回变化；比全量扫会话轻得多）。
-/// 用法：potato diff [--seconds N] [--pts N]；不传 --pts 则先 getState 取基线。
+/// diff — pull incremental updates via updates.getDifference (the server keeps pts and returns only changes; much lighter than a full dialog scan).
+/// Usage: potato diff [--seconds N] [--pts N]; without --pts, call getState first for a baseline.
 pub fn cmd_diff(conn: &mut PotatoConnection, seconds: Option<f64>, pts_arg: Option<u32>, as_json: bool) -> Result<(), String> {
-    // 基线 pts：getState → updates_state#A56C2A3E { pts, qts, date, seq }
+    // Baseline pts: getState -> updates_state#A56C2A3E { pts, qts, date, seq }
     let mut pts = match pts_arg {
         Some(p) => p,
         None => {
             let mut w = TLWriter::new();
             w.ctor(schema::find_ctor("updates.getState").unwrap());
             let raw = conn.invoke(&w.build())?;
-            // 24 字节：ctor(4) pts(4) qts(4) date(4) seq(4) extra(4)
+            // 24 bytes: ctor(4) pts(4) qts(4) date(4) seq(4) extra(4)
             if raw.len() < 8 {
-                return Err(format!("getState 响应过短: {} 字节", raw.len()));
+                return Err(format!("getState response too short: {} bytes", raw.len()));
             }
             u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]])
         }
     };
     if !as_json {
-        println!("基线 pts = {}（每秒拉一次增量，Ctrl+C 退出）", pts);
+        println!("baseline pts = {} (pulling deltas once per second, Ctrl+C to exit)", pts);
     }
     let start = SystemTime::now();
     loop {
@@ -215,9 +215,9 @@ pub fn cmd_diff(conn: &mut PotatoConnection, seconds: Option<f64>, pts_arg: Opti
         w.int(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i32);
         w.int(0); // qts
         let raw = conn.invoke(&w.build())?;
-        // 解析：new_messages 数量 + 新 pts（state ctor 0xA56C2A3E 后 4 字节）
+        // Parse: new_messages count + new pts (4 bytes after state ctor 0xA56C2A3E)
         let ctor = if raw.len() >= 4 { u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) } else { 0 };
-        let new_msgs = count_ctor(&raw, 0x81FF9C4A) + count_ctor(&raw, 0x44F9B43D); // message 出现次数
+        let new_msgs = count_ctor(&raw, 0x81FF9C4A) + count_ctor(&raw, 0x44F9B43D); // number of message constructors
         let too_long = count_ctor(&raw, 0xEB0467FB) > 0; // updateChannelTooLong
         let new_pts = find_state_pts(&raw).unwrap_or(pts);
         let changed = new_msgs > 0 || new_pts != pts || too_long;
@@ -229,13 +229,13 @@ pub fn cmd_diff(conn: &mut PotatoConnection, seconds: Option<f64>, pts_arg: Opti
                 );
             } else {
                 println!(
-                    "[{}] 增量: 新消息 {} 条, pts {} → {}, 响应 {} 字节{}",
+                    "[{}] delta: {} new message(s), pts {} -> {}, response {} bytes{}",
                     format_ts(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as u32),
                     new_msgs,
                     pts,
                     new_pts,
                     raw.len(),
-                    if too_long { " ⚠ updateChannelTooLong（需全量重同步）" } else { "" }
+                    if too_long { " ⚠ updateChannelTooLong (full resync required)" } else { "" }
                 );
             }
         }
@@ -263,7 +263,7 @@ fn count_ctor(raw: &[u8], needle: u32) -> usize {
     c
 }
 
-/// differences 尾部 state: updates_state#A56C2A3E { pts:int, ... } → 取 pts。
+/// Trailing state in a difference: updates_state#A56C2A3E { pts:int, ... }; extract pts.
 fn find_state_pts(raw: &[u8]) -> Option<u32> {
     let n = 0xA56C2A3Eu32.to_le_bytes();
     let mut i = 0usize;
@@ -276,8 +276,8 @@ fn find_state_pts(raw: &[u8]) -> Option<u32> {
     None
 }
 
-/// live —— 观察实时状态（对方正在输入 / 正在上传文件）。
-/// `--direct` 用独立连接（需先停 daemon）；否则只读 typing.json（tail 模式，零连接）。
+/// live — watch live status (peer is typing / uploading a file).
+/// `--direct` uses a dedicated connection (stop the daemon first); otherwise tail typing.json with no connection.
 pub fn cmd_live(
     conn: Option<&mut PotatoConnection>,
     seconds: Option<f64>,
@@ -287,8 +287,8 @@ pub fn cmd_live(
     let mut conn = conn;
     match conn.as_mut() {
         None => {
-            // tail 模式：轮询 typing.json
-            let path = typing_state_path().ok_or("无法定位数据目录（请设置 TATOTALK_HOME）")?;
+            // tail mode: poll typing.json
+            let path = typing_state_path().ok_or("cannot locate data directory (set TATOTALK_HOME)")?;
             let mut shown: usize = 0;
             loop {
                 if let Ok(txt) = fs::read_to_string(&path) {
@@ -345,7 +345,7 @@ pub fn cmd_live(
                             );
                         } else {
                             println!(
-                                "[{}] {} {}：{}",
+                                "[{}] {} {}: {}",
                                 format_ts(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as u32),
                                 spec,
                                 activity_label(if d.text.trim().is_empty() { "draft_clear" } else { "draft" }),
@@ -366,19 +366,19 @@ pub fn cmd_live(
     Ok(())
 }
 
-/// 状态文字：upload_document → 正在上传文件。
+/// Status label: upload_document means uploading a file.
 pub fn activity_label(kind: &str) -> &'static str {
     match kind {
-        "typing" => "正在输入…",
-        "upload_document" => "正在上传文件",
-        "upload_photo" => "正在上传图片",
-        "upload_video" => "正在上传视频",
-        "upload_audio" => "正在上传音频",
-        "upload_round" => "正在上传视频消息",
-        "cancel" => "取消输入",
-        "draft" => "正在输入草稿",
-        "draft_clear" => "清空了草稿",
-        _ => "活动",
+        "typing" => "typing…",
+        "upload_document" => "uploading a file",
+        "upload_photo" => "uploading a photo",
+        "upload_video" => "uploading a video",
+        "upload_audio" => "uploading audio",
+        "upload_round" => "uploading a video message",
+        "cancel" => "cancelled typing",
+        "draft" => "typing a draft",
+        "draft_clear" => "cleared the draft",
+        _ => "activity",
     }
 }
 
@@ -408,7 +408,7 @@ fn describe_activity_line(line: &str) -> String {
             if t.is_empty() {
                 String::new()
             } else {
-                format!("：{}", t)
+                format!(": {}", t)
             }
         }
     )

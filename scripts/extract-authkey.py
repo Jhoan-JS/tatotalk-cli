@@ -27,19 +27,27 @@ MIN_SHANNON_ENTROPY = 7.2
 
 
 def authkey_cache_path(override_out: Optional[str] = None) -> Path:
+    """Match `config::data_dir()` in the CLI so `--save` lands where `tatotalk` reads.
+
+    Order: `--out`, `TATOTALK_HOME`, `POTATO_CLI_HOME`, then the OS data dir
+    (`%APPDATA%\\tatotalk-cli` on Windows, `$XDG_DATA_HOME/tatotalk-cli` or
+    `~/.local/share/tatotalk-cli` elsewhere). The CLI still accepts an older
+    debug copy at `%LOCALAPPDATA%\\tatotalk-lab\\authkey.bin` when the primary
+    file is missing.
+    """
     if override_out:
         return Path(override_out)
-    home = os.environ.get("TATOTALK_HOME", "").strip()
-    if home:
-        return Path(home) / "authkey.bin"
-    # Prefer LocalAppData/tatotalk-lab if that is where the CLI looks
-    local = os.environ.get("LOCALAPPDATA")
-    if local:
-        lab = Path(local) / "tatotalk-lab" / "authkey.bin"
-        if lab.parent.exists() or True:
-            return lab
-    base = os.environ.get("APPDATA") or str(Path.home())
-    return Path(base) / "tatotalk-cli" / "authkey.bin"
+    for var in ("TATOTALK_HOME", "POTATO_CLI_HOME"):
+        home = os.environ.get(var, "").strip()
+        if home:
+            return Path(home) / "authkey.bin"
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or str(Path.home())
+        return Path(base) / "tatotalk-cli" / "authkey.bin"
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg:
+        return Path(xdg) / "tatotalk-cli" / "authkey.bin"
+    return Path.home() / ".local" / "share" / "tatotalk-cli" / "authkey.bin"
 
 
 def shannon_entropy(data: bytes) -> float:
@@ -298,7 +306,7 @@ def main() -> int:
     ap.add_argument(
         "--key-id",
         default=None,
-        help="Select candidate by key_id (hex, e.g. 0xAFFA1B8BC60F76E3)",
+        help="Select candidate by key_id (hex, e.g. 0x0123456789ABCDEF)",
     )
     ap.add_argument(
         "--index",

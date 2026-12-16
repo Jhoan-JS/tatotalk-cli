@@ -20,7 +20,7 @@ mod tests {
         let p = base.join("channel_9.jsonl");
         std::fs::write(&p, "x\n").unwrap();
         rotate_msglog(&base, &p);
-        assert!(!p.exists(), "原文件应被移走");
+        assert!(!p.exists(), "original file should have been moved");
         assert_eq!(std::fs::read_dir(base.join("archive")).unwrap().count(), 1);
         for _ in 0..4 {
             std::fs::write(&p, "y\n").unwrap();
@@ -33,12 +33,12 @@ mod tests {
 
     #[test]
     fn media_matches_handles_metadata_suffix() {
-        assert!(media_matches("[文件]", "[文件]"));
-        assert!(media_matches("[文件] p2.bin 22 B", "[文件]"));
-        assert!(media_matches("[图片] a.jpg 1.2 MB", "[文件]"));
-        assert!(media_matches("[文件] a.zip 1 KB", "[图片]"));
-        assert!(!media_matches("", "[文件]"));
-        assert!(!media_matches("[链接预览] x", "[文件]"));
+        assert!(media_matches("[file]", "[file]"));
+        assert!(media_matches("[file] p2.bin 22 B", "[file]"));
+        assert!(media_matches("[photo] a.jpg 1.2 MB", "[file]"));
+        assert!(media_matches("[file] a.zip 1 KB", "[photo]"));
+        assert!(!media_matches("", "[file]"));
+        assert!(!media_matches("[link preview] x", "[file]"));
     }
 
     #[test]
@@ -63,18 +63,18 @@ mod tests {
         }
         p1.extend_from_slice(&1732000000u32.to_le_bytes());
 
-        let d = parse_draft(&p1).expect("应能解析出合成草稿");
+        let d = parse_draft(&p1).expect("should parse the synthetic draft");
         assert_eq!(d.ptype, "channel");
         assert_eq!(d.peer_id, 20000001);
         assert_eq!(d.text, "hello draft 123");
 
-        // 清空草稿包（draft ctor 0xBA4BAEC5）
+        // empty-draft packet (draft ctor 0xBA4BAEC5)
         let mut p2 = Vec::new();
         p2.extend_from_slice(&0xEE2BB969u32.to_le_bytes());
         p2.extend_from_slice(&0xBDDDE532u32.to_le_bytes());
         p2.extend_from_slice(&20000001u32.to_le_bytes());
         p2.extend_from_slice(&0xBA4BAEC5u32.to_le_bytes());
-        let d2 = parse_draft(&p2).expect("应能解析空草稿");
+        let d2 = parse_draft(&p2).expect("should parse the empty draft");
         assert_eq!(d2.peer_id, 20000001);
         assert_eq!(d2.text, "");
         let _ = w;
@@ -104,7 +104,7 @@ mod tests {
         assert_eq!(acts2[0].kind, "typing");
         assert_eq!(acts2[0].chat_id, 20000001);
 
-        // updateShort 包裹：ctor + update(typing) + date
+        // updateShort wrapper: ctor + update(typing) + date
         let mut raw3 = Vec::new();
         raw3.extend_from_slice(&0x78D4DEC1u32.to_le_bytes());
         raw3.extend_from_slice(&raw[..12]);
@@ -147,19 +147,19 @@ mod tests {
         log_message_to(&dir, spec, &m3).unwrap();
 
         let log = read_peer_log_from(&dir, spec).unwrap();
-        assert_eq!(log.len(), 2, "两个 real_id 聚合为 2 条");
+        assert_eq!(log.len(), 2, "two real_ids aggregate to 2 entries");
         let e7 = log.get(&7).unwrap();
-        assert_eq!(e7.versions, 2, "同 id 两行 = 2 个版本");
-        assert_eq!(e7.text, "编辑后的版本", "最后版本生效");
+        assert_eq!(e7.versions, 2, "two lines for the same id = 2 versions");
+        assert_eq!(e7.text, "编辑后的版本", "latest version wins");
         assert_eq!(e7.from_id, 42);
-        assert_eq!(log.get(&8).unwrap().text, "", "空文本 roundtrip");
+        assert_eq!(log.get(&8).unwrap().text, "", "empty text roundtrip");
 
         let path = dir.join(format!("{}.jsonl", spec));
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         f.write_all(b"this is not json\n").unwrap();
         let log2 = read_peer_log_from(&dir, spec).unwrap();
-        assert_eq!(log2.len(), 2, "坏行被跳过");
+        assert_eq!(log2.len(), 2, "bad line is skipped");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

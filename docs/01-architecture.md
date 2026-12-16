@@ -1,49 +1,49 @@
-# 01 · 传输栈架构
+# 01 · Transport stack
 
-> 这一份讲**为什么能连上**。看懂这个，后面的 CLI 用法才有意义。
+> Why a connection succeeds. The CLI commands only make sense once this layer is clear.
 
 ---
 
-## 1. 分层总览
+## 1. Layer overview
 
-从下往上，一条消息要穿过这些层：
+A message passes through these layers, from the bottom up:
 
 ```
 ┌─────────────────────────────────────────────────┐
-│  MTProto 2.0 消息体                              │  message#81FF9C4A { ... }
+│  MTProto 2.0 message body                       │  message#81FF9C4A { ... }
 ├─────────────────────────────────────────────────┤
-│  MTProto 2.0 加密信封                            │  auth_key_id(8) | msg_key(16) | AES-IGE(inner)
+│  MTProto 2.0 encrypted envelope                 │  auth_key_id(8) | msg_key(16) | AES-IGE(inner)
 │    inner = salt(8) | session_id(8) | msg_id(8)  │
 │          | seq_no(4) | len(4) | payload | pad    │
 ├─────────────────────────────────────────────────┤
-│  Abridged 分帧                                   │  1 byte (n<0x7F) 或 7F + 3 bytes
+│  Abridged framing                               │  1 byte (n<0x7F) or 7F + 3 bytes
 ├─────────────────────────────────────────────────┤
-│  obfuscated2 混淆                                │  64 字节随机头 → AES-CTR 双向流
+│  obfuscated2                                    │  64-byte random header → AES-CTR both ways
 ├─────────────────────────────────────────────────┤
-│  TCP                                             │  DC:port（动态下发）
-│  └─ 可选 SOCKS5                                   │  显式 --proxy / TATOTALK_PROXY
+│  TCP                                            │  DC:port (assigned dynamically)
+│  └─ optional SOCKS5                             │  explicit --proxy / TATOTALK_PROXY
 └─────────────────────────────────────────────────┘
 ```
 
-**没有 TLS。** 静态符号里的 `pt::TLS` 是客户端自己的 OpenSSL 封装，用于内部/本地通信，**客户端到 DC 这条链路不走它**。实测 20334 端口对标准 TLS 握手返回 `WRONG_VERSION_NUMBER`，直接走 `obfuscated2` 即可正常通信。
+**There is no TLS.** The static symbol `pt::TLS` is the client's own OpenSSL wrapper, used for internal or local traffic. **The client-to-DC path does not use it.** Port 20334 answers a standard TLS handshake with `WRONG_VERSION_NUMBER`. Plain `obfuscated2` talks to the DC correctly.
 
-**DC 地址是动态的**：客户端从本地 `pdata/dc.endpoints` 读取，服务端也通过 `help.getConfig` 下发。不同区域与时段分配到的节点 IP 会发生变化，代码中不得假设单一固定节点。
+**DC addresses are dynamic.** The client reads them from the local `pdata/dc.endpoints` file, and the server also returns them from `help.getConfig`. The node IP changes by region and by time. Do not assume a single fixed node.
 
 ---
 
-## 2. obfuscated2 握手（64 字节头）
+## 2. obfuscated2 handshake (64-byte header)
 
 ```python
 hdr = os.urandom(64)
-# 前 4 字节不能是 HTTP 方法名，也不能是 0xEF
+# The first 4 bytes must not be an HTTP method name, and must not be 0xEF
 while hdr[0] == 0xEF or hdr[:4] in (b"GET ", b"POST", b"PVrG"):
     hdr = os.urandom(64)
 
-# ✅ 加密方向：直接用
-enc_key = hdr[8:40]      # 32 字节
-enc_iv  = hdr[40:56]     # 16 字节
+# Encrypt direction: use the header bytes as they are
+enc_key = hdr[8:40]      # 32 bytes
+enc_iv  = hdr[40:56]     # 16 bytes
 
-# ✅ 解密方向：对 48 字节块「整体」反转后再切
+# Decrypt direction: reverse the whole 48-byte block, then split
 _rev    = bytes(reversed(bytes(hdr[8:56])))
 dec_key = _rev[:32]
 dec_iv  = _rev[32:48]
@@ -51,28 +51,28 @@ dec_iv  = _rev[32:48]
 enc = AES-CTR(enc_key, enc_iv)
 dec = AES-CTR(dec_key, dec_iv)
 
-# ✅ 只换最后 8 字节，用 enc 对「整个 64 字节头」加密后取 [56:64]
+# Replace only the last 8 bytes: encrypt the entire 64-byte header, keep [56:64]
 hdr[56:64] = enc.encrypt(bytes(hdr))[56:64]
 sock.sendall(bytes(hdr))
 ```
 
-### ⚠️ 三个致命细节
+### Three details that break the handshake
 
-1. **不要写 `hdr[56:60] = EF EF EF EF`**。
-   官方客户端实现里没有这行。在 84 MB Linux ELF 中搜索 `mov byte [reg+0x38], 0xEF` **出现 0 次**。加上这行会导致服务端静默丢包。
+1. **Do not write `hdr[56:60] = EF EF EF EF`.**
+   The official client does not. A search of the 84 MB Linux ELF for `mov byte [reg+0x38], 0xEF` **hits zero times**. Adding that store makes the server drop the packet and send nothing back.
 
-2. **`reverse(key) + reverse(iv) ≠ reverse(key + iv)`**。
-   解密方向必须整体反转 48 字节再切前 32 / 后 16。分别反转解出来是乱码。
+2. **`reverse(key) + reverse(iv) ≠ reverse(key + iv)`.**
+   The decrypt direction reverses the whole 48-byte block, then takes the first 32 bytes and the last 16. Reversing the two halves separately decrypts to garbage.
 
-3. **判据要能自证**：解出来的内层 `auth_key_id` 必须等于 `SHA1(auth_key)[12:20]`。仅「收到字节了」不算成功。
+3. **The check has to prove itself.** The decrypted inner `auth_key_id` must equal `SHA1(auth_key)[12:20]`. Receiving bytes is not success.
 
-细节见 [04-pitfalls.md](04-pitfalls.md)。
+Details are in [04-pitfalls.md](04-pitfalls.md).
 
 ---
 
-## 3. MTProto 2.0 加密信封
+## 3. MTProto 2.0 encrypted envelope
 
-发送时构造加密包：
+Build the encrypted packet on send:
 
 ```python
 inner = (
@@ -81,7 +81,7 @@ inner = (
     + payload
 )
 
-# 填充：总长必须是 16 的倍数，且 pad 至少 12 字节
+# Padding: total length must be a multiple of 16, and pad must be at least 12 bytes
 pad = 16 - (len(inner) % 16)
 if pad < 12:
     pad += 16
@@ -90,12 +90,12 @@ inner += os.urandom(pad)
 # msg_key = SHA256(auth_key[88:120] || inner)[:16]
 msg_key = hashlib.sha256(auth_key[88:120] + inner).digest()[:16]
 
-# AES key/iv 由 msg_key 和 auth_key 派生
+# AES key and iv are derived from msg_key and auth_key
 ak, aiv = _prepare_aes(auth_key, msg_key, incoming=False)
 enc = struct.pack("<Q", key_id) + msg_key + _ige_encrypt(inner, ak, aiv)
 ```
 
-`_prepare_aes` 是 MTProto 2.0 的标准派生：
+`_prepare_aes` is the standard MTProto 2.0 derivation:
 
 ```python
 def _prepare_aes(key, msg_key, incoming):
@@ -106,63 +106,63 @@ def _prepare_aes(key, msg_key, incoming):
             sha_b[:8] + sha_a[8:24] + sha_b[24:32])   # AES IV
 ```
 
-**注意**：`x=8` 只对 incoming 生效。收发方向切勿写反。
+**Direction matters.** `x=8` applies only when `incoming` is true. Swapping send and receive derives the wrong key.
 
 ---
 
-## 4. 握手时序
+## 4. Handshake sequence
 
-**实测的必经流程**（不是异常分支，是主路径）：
+**Measured main path** (this is the normal sequence, not an error branch):
 
 ```
 client                                     server
   │                                          │
-  ├── ping#7ABE77EC  (初始 salt=0) ─────────►│
+  ├── ping#7ABE77EC  (initial salt=0) ──────►│
   │                                          │
-  │◄── bad_server_salt#EDAB447B ─────────────┤   ← 首包必现！
-  │      带 bad_msg_id/seq/errcode/新盐       │
+  │◄── bad_server_salt#EDAB447B ─────────────┤   ← always on the first packet
+  │      carries bad_msg_id/seq/errcode/salt │
   │                                          │
-  ├── ping#7ABE77EC  (用新盐重发) ──────────►│
+  ├── ping#7ABE77EC  (resent with new salt) ►│
   │                                          │
   │◄── new_session_created#9EC20908 ─────────┤   ← first_msg_id + salt
   ├── msgs_ack#62D6B459 ────────────────────►│
   │                                          │
-  │◄──────── pong#347773C5 ──────────────────┤   ← 握手完成
+  │◄──────── pong#347773C5 ──────────────────┤   ← handshake complete
 ```
 
-`bad_server_salt#EDAB447B` 解密后负载结构：
+Decrypted payload of `bad_server_salt#EDAB447B`:
 
 ```
 +0x00  7b 44 ab ed              = 0xEDAB447B  bad_server_salt
 +0x04  <8 bytes>                = bad_msg_id
 +0x0c  <4 bytes>                = bad_msg_seq
 +0x10  30 00 00 00              = error_code
-+0x14  <8 bytes>                = 新 server_salt
++0x14  <8 bytes>                = new server_salt
 ```
 
 ```python
 if ctor == CTOR_BAD_SERVER_SALT:
     _, _, _, salt = struct.unpack_from("<QIIQ", body, 4)
     self.server_salt = salt
-    continue          # 用新盐重新 ping
+    continue          # ping again with the new salt
 ```
 
-**关键**：`server_salt` **绝不能硬编码**（例如由 `0x1122334455667788` 变为 `0xAABBCCDDEEFF0011`），换机器、跨时段或服务端重启都会变。把它当异常直接抛出将永远无法建连。
+**`server_salt` must not be hard-coded** (it can change from `0x1122334455667788` to `0xAABBCCDDEEFF0011`). It changes across machines, across time, and after a server restart. Treating that message as a fatal error means the client never connects.
 
 ---
 
-## 5. 响应处理
+## 5. Response handling
 
-响应外面包了一层 `rpc_result#F35C6D01`：
+Responses are wrapped in `rpc_result#F35C6D01`:
 
 ```python
 if ctor == CTOR_RPC_RESULT:
     if struct.unpack_from("<Q", body, 4)[0] != sent_mid:
-        continue                    # 不是这次的响应，跳过
+        continue                    # not the response for this request
     inner = body[12:]
     ic = struct.unpack_from("<I", inner, 0)[0]
 
-    # 两种 gzip 构造器都要认
+    # Both gzip constructors must be accepted
     if ic in (CTOR_GZIP_PACKED, CTOR_GZIP_PACKED_ALT):   # 0x3072C41E / 0x3072CFA1
         glen = inner[4]
         if glen < 254:
@@ -173,40 +173,40 @@ if ctor == CTOR_RPC_RESULT:
     return inner
 ```
 
-**坑**：`GzipPacked` 有**两个**构造器（`0x3072C41E` 和 `0x3072CFA1`），只认一个会在大消息上静默失败。
+**Trap:** `GzipPacked` has **two** constructors (`0x3072C41E` and `0x3072CFA1`). Recognizing only one fails silently on large messages.
 
 ---
 
-## 6. 会话生命周期
+## 6. Session lifetime
 
-| 项 | 说明 |
+| Item | Behavior |
 | :--- | :--- |
-| `session_id` | 每次连接随机 8 字节，**不跨连接复用** |
-| `msg_id` | `time.time() * 2**32`，必须严格单调递增，且 4 字节对齐 |
-| `seq_no` | 每个内容消息 +1，实际用 `seq_no * 2 + 1`；非内容确认消息（`msgs_ack`）填 `0` |
-| 重连 | 连接断了就整个重建，`session_id` 换新的 |
+| `session_id` | 8 random bytes per connection. **Never reused across connections.** |
+| `msg_id` | `time.time() * 2**32`. Strictly increasing, and 4-byte aligned. |
+| `seq_no` | Increment by 1 per content message and send `seq_no * 2 + 1`. Non-content acks (`msgs_ack`) use `0`. |
+| Reconnect | Rebuild the whole session. `session_id` is new. |
 
-`msg_id` 的坑：
+`msg_id` trap:
 
 ```python
 mid = int(time.time() * (1 << 32)) & ~3
 if mid <= self.msg_id:
-    mid = self.msg_id + 4       # 同一毫秒内连续发，必须手动推进
+    mid = self.msg_id + 4       # two sends in the same millisecond must advance by hand
 ```
 
-不推进的话，同一毫秒内发两条消息，服务端会认为是重放。
+Without that bump, two messages in the same millisecond look like a replay to the server.
 
 ---
 
-## 7. 重试与连接策略
+## 7. Retry and connection strategy
 
-DC 接受 TCP 很稳，但偶发在请求中途静默（不回包也不断开），超时后**必须重握手**再重发（直接重发会撞上过期盐）。
+The DC accepts TCP reliably, but a request sometimes goes silent in the middle (no reply, and the socket stays open). After a timeout, **handshake again before resending**. A bare resend hits an expired salt.
 
-### DC 发现与 SOCKS5 代理
+### DC discovery and SOCKS5 proxy
 
-- 客户端本地缓存路径：`%APPDATA%\TatoTalk\pdata\dc.endpoints`（或旧版 `%APPDATA%\Potato Desktop\pdata\dc.endpoints`）。
-- 服务端动态下发：`help.getConfig#C4F9186B`。
-- 代理端口**必须显式指定**（`--proxy HOST:PORT` 或环境变量 `TATOTALK_PROXY`）：不隐式猜测本地端口；显式代理握手失败时会自动回退直连，`--proxy none` 强制直连。
+- Local cache: `%APPDATA%\TatoTalk\pdata\dc.endpoints` (older installs: `%APPDATA%\Potato Desktop\pdata\dc.endpoints`).
+- Server assignment: `help.getConfig#C4F9186B`.
+- The proxy port **must be explicit** (`--proxy HOST:PORT` or `TATOTALK_PROXY`). The client does not guess a local port. If an explicit proxy handshake fails, it falls back to a direct connection. `--proxy none` forces direct.
 
 ```bash
 tatotalk --proxy none status
@@ -215,12 +215,12 @@ tatotalk --proxy 127.0.0.1:1080 status
 
 ---
 
-## 8. 常见认知纠偏
+## 8. Common misconceptions
 
-| 常见误区 | 实际情况 |
+| Misconception | What is actually true |
 | :--- | :--- |
-| 「是完全私有协议」 | 标准 MTProto 2.0 + `obfuscated2` 混淆 |
-| 「必须 hook GUI 进程才能收发」 | 纯 socket 直连 DC，无需 GUI 常驻 |
-| 「`pt::TLS` 是通信层」 | 只是客户端本机 OpenSSL 封装，不用于 DC 链路 |
-| 「需要逆向私有 KDF 才能用」 | 只需从已登录客户端只读提取一次 256B `authkey.bin` 缓存到 `$TATOTALK_HOME/authkey.bin` |
-| 「`server_salt` 固定」 | 每次连接由服务端动态下发，绝不能硬编码 |
+| "It is a fully private protocol" | Standard MTProto 2.0 plus `obfuscated2` |
+| "Sending requires hooking the GUI process" | A plain socket to the DC. The GUI does not need to stay running. |
+| "`pt::TLS` is the transport" | The client's local OpenSSL wrapper. It is not used on the DC path. |
+| "A private KDF has to be reversed first" | Read 256 bytes once from a logged-in client and cache them at `$TATOTALK_HOME/authkey.bin` |
+| "`server_salt` is a fixed value" | The server assigns a new salt on every connection. Never hard-code it. |

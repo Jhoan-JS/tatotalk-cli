@@ -11,28 +11,28 @@ pub fn write_input_peer(w: &mut TLWriter, peer_spec: &str, access_hash: u64) -> 
     if s == "self" || s == "me" || s == "saved" {
         w.ctor(0x7DA07EC9); // inputPeerSelf
     } else if s.starts_with("channel_") {
-        let id: u32 = s[8..].parse().map_err(|e| format!("非法 channel id: {}", e))?;
+        let id: u32 = s[8..].parse().map_err(|e| format!("invalid channel id: {}", e))?;
         w.ctor(0x20ADAEF8); // inputPeerChannel
         w.int(id as i32);
         w.ulong(access_hash);
     } else if s.starts_with("user_") {
-        let id: u32 = s[5..].parse().map_err(|e| format!("非法 user id: {}", e))?;
+        let id: u32 = s[5..].parse().map_err(|e| format!("invalid user id: {}", e))?;
         w.ctor(0x7B8E7DE6); // inputPeerUser
         w.int(id as i32);
         w.ulong(access_hash);
     } else if s.starts_with("chat_") {
-        let id: u32 = s[5..].parse().map_err(|e| format!("非法 chat id: {}", e))?;
+        let id: u32 = s[5..].parse().map_err(|e| format!("invalid chat id: {}", e))?;
         w.ctor(0x179BE863); // inputPeerChat
         w.int(id as i32);
     } else {
-        return Err(format!("未识别的 peer 格式: {} (使用 self / channel_<id> / user_<id> / chat_<id>)", peer_spec));
+        return Err(format!("unrecognized peer format: {} (use self / channel_<id> / user_<id> / chat_<id>)", peer_spec));
     }
     Ok(())
 }
 
-/// 构造符合 Potato Desktop 2.22.0.0 (`0x4ceb70`) 反汇编布局的 `messages.getDialogs#A0EE3B73` 请求：
-/// `flags(0) + offset_date(0) + offset_id(0) + offset_peer(inputPeerEmpty#7F3B18EA) + limit + hash(0)`。
-/// 2026-11-28 起服务端严格校验字段完整性，旧版缺 flags/hash 且写 int(0) 会被直回原始 -404 断连。
+/// Build a `messages.getDialogs#A0EE3B73` request matching the Potato Desktop 2.22.0.0 (`0x4ceb70`) disassembly:
+/// `flags(0) + offset_date(0) + offset_id(0) + offset_peer(inputPeerEmpty#7F3B18EA) + limit + hash(0)`.
+/// Since 2026-11-28 the server checks field completeness strictly. The old form (missing flags/hash, writing int(0)) gets a raw -404 and a disconnect.
 pub fn build_get_dialogs_req(limit: i32) -> Vec<u8> {
     let mut w = TLWriter::new();
     w.ctor(schema::find_ctor("messages.getDialogs").unwrap());
@@ -51,24 +51,27 @@ pub fn resolve_or_name(conn: &mut PotatoConnection, target: &str) -> Result<(Str
         return Ok(("self".to_string(), 0));
     }
     if s.starts_with("channel_") || s.starts_with("user_") || s.starts_with("chat_") {
-        // 直接给了 ID：access_hash 仍需要，去 dialogs 里找
+        // ID was given directly: access_hash is still required, so look it up in dialogs.
         return Ok((s.to_string(), lookup_access_hash(conn, s).unwrap_or(0)));
     }
-    // 以前只认带前缀的 spec，`--from 10000001` 这种裸数字会被当成名字去
-    // contacts.search，返回垃圾条后报「未识别的 peer 格式: peer_0」。
-    // 现在裸数字按 id 在会话实体表里找；类型不唯一时报错让人补前缀。
+    // Previously only prefixed specs were accepted, so a bare `--from 10000001`
+    // was treated as a name, sent to contacts.search, and after a garbage hit
+    // reported "unrecognized peer format: peer_0".
+    // Bare numbers are now looked up by id in the dialog entity table. If the
+    // type is not unique, the error asks for a prefix.
     if let Ok(num) = s.parse::<u32>() {
         let (spec, ah) = id_lookup_in_dialogs(conn, num)?;
         return Ok((spec, ah));
     }
 
-    // ① 先在 dialogs 的实体表里按名字找 —— 这里同时拿得到 access_hash，
-    //    比 contacts.search 更可靠（contacts.search 只覆盖联系人，不含群）。
+    // 1. Look up the name in the dialog entity table first. That also yields
+    //    access_hash, and it is more reliable than contacts.search (which
+    //    covers contacts only, not groups).
     if let Some((spec, ah)) = find_in_dialogs(conn, s)? {
         return Ok((spec, ah));
     }
 
-    // ② 退回 contacts.search
+    // 2. Fall back to contacts.search.
     let mut w = TLWriter::new();
     w.ctor(schema::find_ctor("contacts.search").unwrap());
     w.string(s);
@@ -77,18 +80,19 @@ pub fn resolve_or_name(conn: &mut PotatoConnection, target: &str) -> Result<(Str
     let found = types::parse_contacts_found(&raw)?;
     if found.is_empty() {
         return Err(format!(
-            "未找到名为 '{}' 的会话或联系人。用 `{} dialogs` 看看有哪些会话。",
+            "no chat or contact named '{}'. Run `{} dialogs` to list chats.",
             s, crate::config::profile().bin_name
         ));
     }
 
     let pick = found.iter().find(|c| c.name == s).unwrap_or(&found[0]);
-    // 2026-11-18 修：以前不校验解析结果，contacts.search 返回垃圾条（ptype="peer", id=0）
-    // 时会把 "peer_0" 一路带到 write_input_peer，报出「未识别的 peer 格式: peer_0」，
-    // 完全误导（真实原因是没找到这个会话）。
+    // 2026-11-18: parse results were not checked. A garbage contacts.search hit
+    // (ptype="peer", id=0) was forwarded as "peer_0" into write_input_peer and
+    // reported "unrecognized peer format: peer_0", which hid the real cause:
+    // the chat was not found.
     if !matches!(pick.ptype, "user" | "chat" | "channel") || pick.peer_id == 0 {
         return Err(format!(
-            "未找到名为 '{}' 的会话或联系人（解析结果无效：{}_{}）。用 `{} dialogs` 看看有哪些会话。",
+            "no chat or contact named '{}' (invalid parse result: {}_{}). Run `{} dialogs` to list chats.",
             s, pick.ptype, pick.peer_id, crate::config::profile().bin_name
         ));
     }
@@ -101,8 +105,8 @@ pub fn resolve_or_name(conn: &mut PotatoConnection, target: &str) -> Result<(Str
     Ok((spec, ah))
 }
 
-/// 按纯数字 id 在会话实体表里定位（用于 `--from 10000001` 这类裸 id）。
-/// 唯一命中才返回；用户/群同名 id 撞车时要求调用方补 user_/channel_ 前缀。
+/// Locate a bare numeric id in the dialog entity table (for `--from 10000001`).
+/// Returns only a unique hit. If a user and a group share the id, the caller must add a user_/channel_ prefix.
 fn id_lookup_in_dialogs(conn: &mut PotatoConnection, id: u32) -> Result<(String, u64), String> {
     let raw = conn.invoke(&build_get_dialogs_req(200))?;
     let (_, entities) = types::parse_dialogs_full(&raw)?;
@@ -110,21 +114,21 @@ fn id_lookup_in_dialogs(conn: &mut PotatoConnection, id: u32) -> Result<(String,
     match hits.len() {
         1 => Ok((format!("{}_{}", hits[0].ptype, hits[0].id), hits[0].access_hash)),
         0 => Err(format!(
-            "会话列表里没有 id={} 的实体；如确定是用户/群，请写成 user_{} / channel_{} / chat_{}",
+            "no entity with id={} in the dialog list; if it is a user or group, write user_{} / channel_{} / chat_{}",
             id, id, id, id
         )),
         _ => {
             let list: Vec<String> = hits.iter().take(6)
                 .map(|e| format!("{}_{} ({})", e.ptype, e.id, e.name)).collect();
-            Err(format!("id={} 匹配到 {} 个实体，请加前缀：
+            Err(format!("id={} matched {} entities, add a prefix:
   {}", id, hits.len(), list.join("
   ")))
         }
     }
 }
 
-/// 从 dialogs 里按显示名查找，返回 (spec, access_hash)。
-/// 支持精确匹配，也支持唯一的包含匹配（方便只写关键词）。
+/// Look up a display name in dialogs and return (spec, access_hash).
+/// Exact match, plus a unique substring match so a keyword is enough.
 fn find_in_dialogs(
     conn: &mut PotatoConnection,
     name: &str,
@@ -140,15 +144,15 @@ fn find_in_dialogs(
 
     let lower = name.to_lowercase();
 
-    // 精确匹配优先
+    // exact match first
     if let Some(e) = entities.iter().find(|e| e.name == name) {
         return Ok(Some((format!("{}_{}", e.ptype, e.id), e.access_hash)));
     }
-    // 大小写不敏感
+    // case-insensitive
     if let Some(e) = entities.iter().find(|e| e.name.to_lowercase() == lower) {
         return Ok(Some((format!("{}_{}", e.ptype, e.id), e.access_hash)));
     }
-    // 唯一包含
+    // unique substring match
     let hits: Vec<&types::EntityName> = entities
         .iter()
         .filter(|e| !e.name.is_empty() && e.name.to_lowercase().contains(&lower))
@@ -164,7 +168,7 @@ fn find_in_dialogs(
             .map(|e| format!("{}_{} ({})", e.ptype, e.id, e.name))
             .collect();
         return Err(format!(
-            "'{}' 匹配到 {} 个会话，请写得更精确：\n  {}",
+            "'{}' matched {} chats, be more specific:\n  {}",
             name,
             hits.len(),
             list.join("\n  ")
@@ -205,8 +209,8 @@ pub fn cmd_status(conn: &mut PotatoConnection, as_json: bool) -> Result<(), Stri
         .clone()
         .unwrap_or_else(|| "none (direct)".to_string());
 
-    // whoami：users.getUsers + inputUserSelf。以前 status 只报 auth_key_id，
-    // 多账号排障时看不出当前是哪个号。
+    // whoami: users.getUsers + inputUserSelf. status used to report only
+    // auth_key_id, which did not identify the account during multi-account debugging.
     let self_info: Option<String> = {
         let mut w2 = TLWriter::new();
         w2.ctor(schema::find_ctor("users.getUsers").unwrap());
@@ -247,19 +251,20 @@ pub fn cmd_status(conn: &mut PotatoConnection, as_json: bool) -> Result<(), Stri
 // 3. resolve
 // ---------------------------------------------------------------------------
 pub fn cmd_resolve(conn: &mut PotatoConnection, name: &str, as_json: bool) -> Result<(), String> {
-    // 2026-11-19 改：以前只走 contacts.search（不含群），`history --peer` 能解析的
-    // 名字它反而失败。现在统一走 resolve_or_name（dialogs 实体表优先），并补出
-    // access_hash —— `rpc` / `cgm` 这类要手拼 ah 的命令直接从这里抄。
+    // 2026-11-19: this used to call only contacts.search (no groups), so a name
+    // that `history --peer` could resolve failed here. It now goes through
+    // resolve_or_name (dialog entities first) and also returns access_hash,
+    // which `rpc` / `cgm` can copy when they have to assemble ah by hand.
     let (spec, ah) = resolve_or_name(conn, name)?;
     let (ptype, pid) = if spec == "self" {
         ("user".to_string(), 0u32)
     } else {
         let (t, i) = spec
             .split_once('_')
-            .ok_or_else(|| format!("解析结果无效: {}", spec))?;
-        (t.to_string(), i.parse::<u32>().map_err(|_| format!("解析结果无效: {}", spec))?)
+            .ok_or_else(|| format!("invalid resolve result: {}", spec))?;
+        (t.to_string(), i.parse::<u32>().map_err(|_| format!("invalid resolve result: {}", spec))?)
     };
-    // 显示名：dialogs 实体表兜底（contacts.search 路径不带出名字）
+    // Display name: fall back to the dialog entity table (contacts.search does not return a name).
     let mut display = String::new();
     if spec != "self" {
         if let Ok(raw) = conn.invoke(&build_get_dialogs_req(100)) {

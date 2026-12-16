@@ -12,24 +12,24 @@ use crate::types;
 use super::*;
 
 // ---------------------------------------------------------------------------
-// 7b. download — 从历史消息里取出媒体并保存到本地
+// 7b. download — pull media out of a history message and save it locally
 // ---------------------------------------------------------------------------
-/// 从消息的 media 字节里抽出可下载定位符。
-/// 返回 (location_bytes, 建议扩展名, 描述)
+/// Pull a downloadable locator out of a message's media bytes.
+/// Fields are location bytes, a suggested extension, and a description.
 pub(super) struct MediaLoc {
-    /// 直接塞进 upload.getFile 的 location 字段（整段 messageMedia 或其内层对象）
+    /// Bytes placed directly in the upload.getFile location field (the whole messageMedia, or its inner object)
     pub(super) location: Vec<u8>,
     pub(super) ext: &'static str,
     pub(super) desc: String,
-    /// document 声明的字节数（photo 为 0 = 未知），用于进度显示与完整性校验
+    /// Declared document size in bytes (0 for a photo means unknown), used for progress and a completeness check
     pub(super) size: i64,
-    /// document 的原始文件名（documentAttributeFilename#15590068），photo 为 None
+    /// Original document filename (documentAttributeFilename#15590068); None for a photo
     pub(super) filename: Option<String>,
 }
 
 pub(super) fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
     if media.len() < 8 {
-        return Err("媒体数据过短".to_string());
+        return Err("media data is too short".to_string());
     }
     let ctor = u32::from_le_bytes([media[0], media[1], media[2], media[3]]);
 
@@ -39,9 +39,9 @@ pub(super) fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
             let mut r = TLReader::new(&media[4..]);
             let mflags = r.int().map_err(|e| e.to_string())?;
             if (mflags & 1) == 0 {
-                return Err("这条图片消息没有实际图片（可能已被清理）".to_string());
+                return Err("this photo message has no actual photo (it may have been stripped)".to_string());
             }
-            // photo#9288DD29：ctor | flags | id:long | access_hash:long | date:int | sizes:Vector
+            // photo#9288DD29: ctor | flags | id:long | access_hash:long | date:int | sizes:Vector
             let photo = &media[8..];
             let mut pr = TLReader::new(photo);
             pr.ctor().ok();
@@ -50,7 +50,7 @@ pub(super) fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
             let _photo_ah = pr.ulong().unwrap_or(0);
             pr.uint().ok();
             if pr.ctor().ok() != Some(types::C_VECTOR) {
-                return Err("photo.sizes 向量缺失".to_string());
+                return Err("photo.sizes vector is missing".to_string());
             }
             let n_sizes = pr.int().map_err(|e| e.to_string())?;
             // (volume_id, local_id, secret, px, size_bytes, type)
@@ -80,14 +80,14 @@ pub(super) fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
                 let size_type = pr.string().unwrap_or_default();
                 let lctor = match pr.ctor() { Ok(c) => c, Err(_) => break };
                 let (vol_id, local_id, secret) = if lctor == types::C_FILE_LOCATION {
-                    // 标准 fileLocation#53D69076：{ dc_id:int, volume_id:long, local_id:int, secret:long }
+                    // Standard fileLocation#53D69076: { dc_id:int, volume_id:long, local_id:int, secret:long }
                     let _dc_id = pr.int().unwrap_or(0);
                     let vol = pr.ulong().unwrap_or(0) as i64;
                     let loc = pr.int().unwrap_or(0);
                     let sec = pr.ulong().unwrap_or(0) as i64;
                     (vol, loc, sec)
                 } else if lctor == types::C_PHOTO_SIZE_LOCATION {
-                    // 旧版 Potato 自定义 0x44071204：ctor | f1:int | f2:int | date:int | v1:long | v2:long
+                    // Legacy Potato custom 0x44071204: ctor | f1:int | f2:int | date:int | v1:long | v2:long
                     let _f1 = pr.int().ok();
                     let _f2 = pr.int().ok();
                     pr.uint().ok();
@@ -110,15 +110,15 @@ pub(super) fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
                 }
             }
             let (vol_id, local_id, secret, _px, size_bytes, _size_type) =
-                best.ok_or_else(|| "photo.size 里没有可下载的 location".to_string())?;
+                best.ok_or_else(|| "no downloadable location in photo.size".to_string())?;
             let mut w = TLWriter::new();
             w.ctor(0x14637196); // inputFileLocation#14637196
             w.long(vol_id);
             w.int(local_id);
             w.long(secret);
-            // 2026-11-18：扩展名以前硬编码 "jpg" → PNG/WebP/GIF 全被存成 .jpg。
-            // photoSize.type（x/y/z/w/m）不带格式信息，真正的格式要看**实际字节魔数**，
-            // 所以这里先占位 jpg，download_to_file 拿到首块字节后再纠正扩展名。
+            // 2026-11-18: the extension used to be hardcoded as "jpg", so PNG/WebP/GIF were all stored as .jpg.
+            // photoSize.type (x/y/z/w/m) carries no format. The real format is the byte magic,
+            // so this stays "jpg" until download_to_file sees the first chunk and corrects the extension.
             Ok(MediaLoc {
                 location: w.build(),
                 ext: "jpg",
@@ -132,25 +132,25 @@ pub(super) fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
             let mut r = TLReader::new(&media[4..]);
             let mflags = r.int().map_err(|e| e.to_string())?;
             if (mflags & 1) == 0 {
-                return Err("这条文件消息没有实际文件".to_string());
+                return Err("this file message has no actual file".to_string());
             }
-            // document 布局（2026-11-18 修正：media 里还有**内层 ctor** 0x87232BC7）：
+            // Document layout (fixed 2026-11-18: media still has an inner ctor 0x87232BC7):
             //   [7C4414D3][flags][87232BC7][id:long][ah:long][date:int][mime][size][thumb]...
-            // 以前把内层 ctor 当 id 高 32 位读 → id/ah 整体错位 4 字节 → download 404。
+            // Reading that inner ctor as the high 32 bits of id shifted id/access_hash by 4 bytes and download returned 404.
             let inner = &media[8..];
             let mut dr = TLReader::new(inner);
-            dr.ctor().ok();                       // 内层 document ctor = 0x87232BC7（以前漏读）
+            dr.ctor().ok();                       // inner document ctor = 0x87232BC7 (previously not consumed)
             let doc_id = dr.ulong().unwrap_or(0) as i64;
             let doc_ah = dr.ulong().unwrap_or(0) as i64;
             dr.uint().ok();
             let mime = dr.string().unwrap_or_default();
-            // mime 之后紧跟 size:int（document 声明的大小；download 用它显示进度与校验）
+            // size:int follows mime immediately (the declared document size; download uses it for progress and the check)
             let doc_size = dr.int().unwrap_or(0) as i64;
-            // 文件名在 attributes 向量里（documentAttributeFilename#15590068）；
-            // thumb 结构不固定，这里直接字节扫描该 ctor 再读 TL string。
+            // The filename is in the attributes vector (documentAttributeFilename#15590068).
+            // The thumb layout is not fixed, so scan for that ctor and then read the TL string.
             let filename = find_document_filename(&media);
-            // 2026-11-18 Frida 实测：inputDocumentFileLocation#430F0724
-            //   { id:long, access_hash:long, version:int } —— version 恒 0
+            // 2026-11-18 Frida capture: inputDocumentFileLocation#430F0724
+            //   { id:long, access_hash:long, version:int } — version is always 0
             let mut w = TLWriter::new();
             w.ctor(0x430F0724);
             w.long(doc_id);
@@ -184,15 +184,15 @@ pub(super) fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
                 filename,
             })
         }
-        types::C_MEDIA_EMPTY => Err("这条消息没有媒体".to_string()),
-        types::C_MEDIA_WEBPAGE => Err("这是链接预览，没有可下载的文件".to_string()),
-        types::C_MEDIA_GEO | types::C_MEDIA_GEO_LIVE => Err("这是位置消息，没有文件".to_string()),
-        types::C_MEDIA_CONTACT => Err("这是联系人消息，没有文件".to_string()),
-        types::C_MEDIA_VENUE => Err("这是地点消息，没有文件".to_string()),
-        types::C_MEDIA_DICE => Err("这是动画表情，没有文件".to_string()),
-        types::C_MEDIA_GAME => Err("这是小游戏，没有文件".to_string()),
-        types::C_MEDIA_INVOICE => Err("这是账单，没有文件".to_string()),
-        other => Err(format!("暂不支持下载该媒体类型 0x{:08X}", other)),
+        types::C_MEDIA_EMPTY => Err("this message has no media".to_string()),
+        types::C_MEDIA_WEBPAGE => Err("this is a link preview and has no downloadable file".to_string()),
+        types::C_MEDIA_GEO | types::C_MEDIA_GEO_LIVE => Err("this is a location message and has no file".to_string()),
+        types::C_MEDIA_CONTACT => Err("this is a contact message and has no file".to_string()),
+        types::C_MEDIA_VENUE => Err("this is a venue message and has no file".to_string()),
+        types::C_MEDIA_DICE => Err("this is an animated emoji and has no file".to_string()),
+        types::C_MEDIA_GAME => Err("this is a game and has no file".to_string()),
+        types::C_MEDIA_INVOICE => Err("this is an invoice and has no file".to_string()),
+        other => Err(format!("downloading media type 0x{:08X} is not supported yet", other)),
     }
 }
 
@@ -205,45 +205,45 @@ pub fn cmd_download(
 ) -> Result<(), String> {
     let (spec, access_hash) = resolve_or_name(conn, peer_arg)?;
 
-    // ① 定位这条消息，取出它的 media 原始字节
-    // 2026-11-18 修：以前固定拉「最近 100 条」再找 → 老消息（>100 条之前）一律报
-    // 「没找到消息 #N」，而消息明明存在（get 命令能取到）。
-    // getHistory 的语义是 offset_id=N 时只返回 id<N 的消息，所以 offset_id=msg_id+1、
-    // limit=1 就能精确命中这一条（fetch_single_message 就是这么做的）。
+    // ① Locate this message and take its raw media bytes.
+    // 2026-11-18: fetching a fixed "latest 100" and then searching reported
+    // "message #N not found" for anything older than 100, even when get could still read it.
+    // getHistory with offset_id=N returns only messages with id<N, so offset_id=msg_id+1
+    // and limit=1 hit this one message exactly (that is what fetch_single_message does).
     let raw = fetch_history_at(conn, &spec, access_hash, msg_id)?;
     let media_bytes = types::find_message_media(&raw, msg_id as u32)?
         .ok_or_else(|| format!(
-            "在会话 {} 里定位不到消息 #{}（可能已删除，或不是媒体消息）",
+            "in dialog {}, message #{} was not found (it may have been deleted, or it is not a media message)",
             spec, msg_id
         ))?;
 
     let loc = extract_media_location(&media_bytes)?;
 
-    // ② 落点：--out 空或目录 → <default_download_dir>/<MMDD>/<原名>
+    // ② Destination: an empty or directory --out becomes <default_download_dir>/<MMDD>/<original name>
     let final_path = resolve_out_path(out_path, &spec, msg_id, &loc);
     if !as_json {
         if loc.size > 0 {
             eprintln!(
-                "开始下载 {} (#{}，{:.1} MB) → {}",
+                "downloading {} (#{}, {:.1} MB) -> {}",
                 loc.desc,
                 msg_id,
                 loc.size as f64 / 1048576.0,
                 final_path
             );
         } else {
-            eprintln!("开始下载 {} (#{}) → {}", loc.desc, msg_id, final_path);
+            eprintln!("downloading {} (#{}) -> {}", loc.desc, msg_id, final_path);
         }
     }
 
-    // ③ 大小预判：4GB 是 4 字节 offset 的理论上限，超了直接说清楚，不白跑流量
+    // ③ Size check: 4GB is the theoretical limit of a 4-byte offset. Above that, fail immediately instead of spending bandwidth.
     if loc.size > 4_290_000_000 {
         return Err(format!(
-            "文件 {:.0} MB 超过协议可寻址上限 4091MB（upload.getFile 的 offset 只有 4 字节）",
+            "file {:.0} MB exceeds the protocol addressable limit of 4091MB (upload.getFile offset is only 4 bytes)",
             loc.size as f64 / 1048576.0
         ));
     }
 
-    // ④ 流式下载（返回最终落点：photo 可能按魔数改了扩展名）
+    // ④ Stream the download (the returned path may have a magic-corrected extension for photos)
     let (written, final_path) = download_to_file(conn, &loc, &final_path, &format!("#{}", msg_id))?;
 
     if as_json {
@@ -252,33 +252,33 @@ pub fn cmd_download(
             loc.desc, spec, msg_id, json_escape(&final_path), written
         );
     } else {
-        println!("已下载 {} (#{}) → {} ({} 字节)", loc.desc, msg_id, final_path, written);
+        println!("downloaded {} (#{}) -> {} ({} bytes)", loc.desc, msg_id, final_path, written);
     }
     Ok(())
 }
 
 
 // ---------------------------------------------------------------------------
-// 7d. takeout 下载 —— Potato 走的是 invokeWithTakeout 包装
+// 7d. takeout download — Potato wraps the call in invokeWithTakeout
 // ---------------------------------------------------------------------------
-/// Potato 的客户端把 upload.getFile 包在 `invokeWithTakeout#ACA9FD2E` 里发
-/// （二进制里 `MTPinvokeWithTakeout` 出现 102 次，`upload_getFile` 的
-///  C++ 修饰名就是 `MTPinvokeWithTakeout<MTPupload_getFile>`）。
+/// Potato's client sends upload.getFile inside `invokeWithTakeout#ACA9FD2E`
+/// (`MTPinvokeWithTakeout` appears 102 times in the binary, and the C++
+///  mangled name of `upload_getFile` is `MTPinvokeWithTakeout<MTPupload_getFile>`).
 ///
-/// 流程必须是：
+/// The sequence has to be:
 ///   ① account.initTakeoutSession#F05B4804 { flags: bit3=files, file_max_size }
-///      → 返回 account.takeout#4DBA4501 { id:long }
+///      -> returns account.takeout#4DBA4501 { id:long }
 ///   ② invokeWithTakeout#ACA9FD2E { takeout_id:long, query:upload.getFile }
 ///   ③ account.finishTakeoutSession#1D2652EE { flags, takeout_id }
 fn init_takeout(conn: &mut PotatoConnection) -> Result<i64, String> {
-    // Potato 的 scheme 里 account.initTakeoutSession 的字段（按二进制名字表）：
+    // Fields of account.initTakeoutSession in Potato's scheme (from the binary name table):
     //   flags | [bit0] message_users | [bit1] message_chats | [bit2] message_megagroups
     //         | [bit3] message_channels | [bit4] files | [bit5] file_max_size
-    // 注意：上游 Telegram 里 files 是 bit3，但 Potato 多了 message_channels 这一项，
-    // 位序可能整体后移。这里按「只开 files、不给 file_max_size」的最保守形式试。
+    // Upstream Telegram puts files at bit3, but Potato inserts message_channels,
+    // so the bit positions may all shift later. Try the most conservative form: files on, no file_max_size.
     let attempts: Vec<(i32, Option<i64>, &str)> = vec![
-        (1 << 4, None, "files=bit4"),                       // Potato 位序（含 megagroups+channels）
-        (1 << 3, None, "files=bit3（上游位序）"),
+        (1 << 4, None, "files=bit4"),                       // Potato bit order (includes megagroups + channels)
+        (1 << 3, None, "files=bit3 (upstream bit order)"),
         (1 << 4, Some(20 * 1024 * 1024), "files=bit4 + max_size"),
         (1 << 3, Some(20 * 1024 * 1024), "files=bit3 + max_size"),
     ];
@@ -302,12 +302,12 @@ fn init_takeout(conn: &mut PotatoConnection) -> Result<i64, String> {
                     ]);
                     return Ok(id);
                 }
-                last_err = format!("{}: 响应 0x{:08X}", label, ctor);
+                last_err = format!("{}: response 0x{:08X}", label, ctor);
             }
-            Err(e) => last_err = format!("{}: {}", label, e.lines().next().unwrap_or("失败")),
+            Err(e) => last_err = format!("{}: {}", label, e.lines().next().unwrap_or("failed")),
         }
     }
-    Err(format!("initTakeoutSession 全部尝试失败，最后一次：{}", last_err))
+    Err(format!("initTakeoutSession: all attempts failed, last error: {}", last_err))
 }
 
 fn finish_takeout(conn: &mut PotatoConnection, takeout_id: i64) -> Result<(), String> {
@@ -320,10 +320,10 @@ fn finish_takeout(conn: &mut PotatoConnection, takeout_id: i64) -> Result<(), St
         u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
     } else { 0 };
     if ctor == types::C_BOOL_TRUE { Ok(()) }
-    else { Err(format!("finishTakeoutSession 返回 0x{:08X}", ctor)) }
+    else { Err(format!("finishTakeoutSession returned 0x{:08X}", ctor)) }
 }
 
-/// 用 takeout 包装发 upload.getFile
+/// Send upload.getFile wrapped in a takeout
 fn takeout_get_file(
     conn: &mut PotatoConnection,
     takeout_id: i64,
@@ -334,7 +334,7 @@ fn takeout_get_file(
     let mut w = TLWriter::new();
     w.ctor(schema::find_ctor("invokeWithTakeout").unwrap());
     w.long(takeout_id);
-    // query 是 !X（方法本身），直接内联 upload.getFile
+    // query is !X (the method itself); inline upload.getFile directly
     w.ctor(schema::find_ctor("upload.getFile").unwrap());
     w.buf.extend_from_slice(location);
     w.int(offset);
@@ -351,32 +351,32 @@ pub fn cmd_download_takeout(
 ) -> Result<(), String> {
     let (spec, access_hash) = resolve_or_name(conn, peer_arg)?;
 
-    // 2026-11-19 修：以前固定拉「最近 100 条」再找 → 老消息一律报
-    // 「最近的 100 条里没找到」。现在与 download 一样按 id 精确取
-    //（getHistory 的 offset_id=N 只返回 id<N 的消息，offset_id=id+1、limit=1 恰好命中）。
+    // 2026-11-19: fetching a fixed "latest 100" and then searching reported
+    // "not found in the latest 100" for every older message. Fetch by id, same as download
+    // (getHistory offset_id=N returns only id<N, so offset_id=id+1 and limit=1 hit it exactly).
     let raw = fetch_history_at(conn, &spec, access_hash, msg_id)?;
     let media_bytes = types::find_message_media(&raw, msg_id as u32)?
         .ok_or_else(|| format!(
-            "在会话 {} 里定位不到消息 #{}（可能已删除，或不是媒体消息）",
+            "in dialog {}, message #{} was not found (it may have been deleted, or it is not a media message)",
             spec, msg_id
         ))?;
     let loc = extract_media_location(&media_bytes)?;
 
-    // ① 开 takeout
+    // ① Open the takeout
     let takeout_id = init_takeout(conn)?;
     if !as_json {
         println!("① initTakeoutSession -> id={}", takeout_id);
     }
 
-    // ② 在 takeout 内读
+    // ② Read inside the takeout
     let result = (|| -> Result<Vec<u8>, String> {
         let resp = takeout_get_file(conn, takeout_id, &loc.location, 0, 4096)?;
         if resp.len() < 4 {
-            return Err("upload.getFile 响应过短".to_string());
+            return Err("upload.getFile response too short".to_string());
         }
         let c = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
         if c != 0x096A18D5 {
-            return Err(format!("upload.getFile 未预期响应 0x{:08X}", c));
+            return Err(format!("upload.getFile unexpected response 0x{:08X}", c));
         }
         let mut rr = TLReader::new(&resp[4..]);
         rr.ctor().ok();
@@ -384,12 +384,12 @@ pub fn cmd_download_takeout(
         rr.bytes().map_err(|e| e.to_string())
     })();
 
-    // ③ 关 takeout（无论成败都要关）
+    // ③ Close the takeout (always, whether the read succeeded or not)
     let _ = finish_takeout(conn, takeout_id);
 
     let data = result?;
     if data.is_empty() {
-        return Err("takeout 内读到 0 字节（服务端仍返回空）".to_string());
+        return Err("read 0 bytes inside the takeout (the server still returned empty)".to_string());
     }
 
     let final_path = if out_path.is_empty() {
@@ -399,7 +399,7 @@ pub fn cmd_download_takeout(
     } else {
         out_path.to_string()
     };
-    fs::write(&final_path, &data).map_err(|e| format!("写入 '{}' 失败: {}", final_path, e))?;
+    fs::write(&final_path, &data).map_err(|e| format!("failed to write '{}': {}", final_path, e))?;
 
     if as_json {
         println!(
@@ -407,17 +407,17 @@ pub fn cmd_download_takeout(
             loc.desc, msg_id, json_escape(&final_path), data.len()
         );
     } else {
-        println!("已下载 {} (#{}) → {} ({} 字节，经 takeout)", loc.desc, msg_id, final_path, data.len());
+        println!("downloaded {} (#{}) -> {} ({} bytes, via takeout)", loc.desc, msg_id, final_path, data.len());
     }
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// 7c. download-self — 同一个连接内 上传→发送→读取，验证「同会话」假设
+// 7c. download-self — upload, send, and read on the same connection, to test the "same session" assumption
 // ---------------------------------------------------------------------------
-/// 有些实现要求 upload.getFile 与 upload.saveFilePart 在**同一会话**内完成。
-/// 之前所有 download 尝试都是「别的进程上传的文件 + 新连接去读」，
-/// 从没验证过同会话路径。这个函数就是补上那个实验。
+/// Some implementations require upload.getFile and upload.saveFilePart to finish in the same session.
+/// Every earlier download attempt was "a file uploaded by another process, read on a new connection",
+/// so the same-session path was never checked. This function is that experiment.
 pub fn cmd_download_self(
     conn: &mut PotatoConnection,
     peer_arg: &str,
@@ -425,7 +425,7 @@ pub fn cmd_download_self(
 ) -> Result<(), String> {
     let (spec, access_hash) = resolve_or_name(conn, peer_arg)?;
 
-    // 一段可校验的字节（PNG 头 + 自定义尾）
+    // Bytes that can be checked (PNG header plus a custom tail)
     let payload: Vec<u8> = {
         let mut v = vec![
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
@@ -440,19 +440,19 @@ pub fn cmd_download_self(
     let file_id = (now as i64) & 0x7FFFFFFFFFFFFFFF;
     let filename = "selftest.png";
 
-    // ① 同连接内上传
+    // ① Upload on this same connection
     let mut w_up = TLWriter::new();
     w_up.ctor(schema::find_ctor("upload.saveFilePart").unwrap());
     w_up.long(file_id);
     w_up.int(0);
     w_up.bytes(&payload);
     let up_raw = conn.invoke(&w_up.build())?;
-    let up_verdict = types::judge_response(&up_raw, "上传分片")?;
+    let up_verdict = types::judge_response(&up_raw, "upload part")?;
     if !as_json {
-        println!("① 上传 {}B -> {}", payload.len(), up_verdict);
+        println!("① uploaded {}B -> {}", payload.len(), up_verdict);
     }
 
-    // ② 同连接内发出
+    // ② Send on this same connection
     let mut w_m = TLWriter::new();
     w_m.ctor(schema::find_ctor("messages.sendMedia").unwrap());
     w_m.int(0);
@@ -467,12 +467,12 @@ pub fn cmd_download_self(
     w_m.string("selftest");
     w_m.long(((now.wrapping_add(1)) as i64) & 0x7FFFFFFFFFFFFFFF);
     let send_raw = conn.invoke(&w_m.build())?;
-    let send_verdict = types::judge_response(&send_raw, "发送自测媒体")?;
+    let send_verdict = types::judge_response(&send_raw, "send self-test media")?;
     if !as_json {
-        println!("② 发送 -> {}", send_verdict);
+        println!("② sent -> {}", send_verdict);
     }
 
-    // ③ 同连接内回读，拿到刚落库那条的 photoSize.location
+    // ③ Read back on this same connection and take the photoSize.location of the row just stored
     let mut wv = TLWriter::new();
     wv.ctor(schema::find_ctor("messages.getHistory").unwrap());
     write_input_peer(&mut wv, &spec, access_hash)?;
@@ -481,13 +481,13 @@ pub fn cmd_download_self(
     let hist = conn.invoke(&wv.build())?;
     let locs = types::extract_all_photo_locations(&hist)?;
     if locs.is_empty() {
-        return Err("自测失败：回读里没找到任何 photo location".to_string());
+        return Err("self-test failed: read-back found no photo location".to_string());
     }
     if !as_json {
-        println!("③ 回读到 {} 个 location", locs.len());
+        println!("③ read back {} location(s)", locs.len());
     }
 
-    // ④ 同连接内逐个读，报告每个的真实结果
+    // ④ Read each one on this same connection and report the real result
     let mut results = Vec::new();
     for (i, loc) in locs.iter().enumerate() {
         let mut wf = TLWriter::new();
@@ -506,20 +506,20 @@ pub fn cmd_download_self(
                         let bytes = rr.bytes().unwrap_or_default();
                         let match_head = bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]);
                         results.push(format!(
-                            "loc[{}]: upload.file, {} 字节, 头匹配={}",
+                            "loc[{}]: upload.file, {} bytes, header_match={}",
                             i,
                             bytes.len(),
                             match_head
                         ));
                         if bytes.len() >= payload.len() && bytes == payload {
-                            results.push(format!("loc[{}]: ✅ 与上传内容完全一致", i));
+                            results.push(format!("loc[{}]: ✅ matches the uploaded bytes exactly", i));
                         }
                     } else {
-                        results.push(format!("loc[{}]: 响应 0x{:08X}", i, c));
+                        results.push(format!("loc[{}]: response 0x{:08X}", i, c));
                     }
                 }
             }
-            Err(e) => results.push(format!("loc[{}]: {}", i, e.lines().next().unwrap_or("失败"))),
+            Err(e) => results.push(format!("loc[{}]: {}", i, e.lines().next().unwrap_or("failed"))),
         }
     }
 
@@ -532,7 +532,7 @@ pub fn cmd_download_self(
             results.iter().map(|r| format!("\"{}\"", json_escape(r))).collect::<Vec<_>>().join(",")
         );
     } else {
-        println!("④ 读取结果：");
+        println!("④ read results:");
         for r in &results {
             println!("   {}", r);
         }
@@ -542,10 +542,10 @@ pub fn cmd_download_self(
 
 
 // ---------------------------------------------------------------------------
-// 7z. raw-getfile —— 直接用给定的 location 十六进制调 upload.getFile
+// 7z. raw-getfile — call upload.getFile with a given location hex string
 // ---------------------------------------------------------------------------
-/// 诊断命令：`--loc-hex` 是完整的 location TL 字节（含 ctor），用于验证
-/// 「协议层是否打通」，与群/消息无关（upload.getFile 只认 location）。
+/// Diagnostic command: `--loc-hex` is the full location TL bytes (including the ctor), used to check
+/// that the protocol path works. It does not depend on a chat or a message (upload.getFile only knows the location).
 pub fn cmd_raw_getfile(
     conn: &mut PotatoConnection,
     loc_hex: &str,
@@ -557,18 +557,18 @@ pub fn cmd_raw_getfile(
 ) -> Result<(), String> {
     let hex: String = loc_hex.chars().filter(|c| !c.is_whitespace()).collect();
     if hex.len() % 2 != 0 {
-        return Err("--loc-hex 必须是偶数长度的十六进制".to_string());
+        return Err("--loc-hex must be even-length hexadecimal".to_string());
     }
     let mut loc = Vec::with_capacity(hex.len() / 2);
     let hb = hex.as_bytes();
     let mut i = 0;
     while i + 1 < hb.len() {
-        let hi = (hb[i] as char).to_digit(16).ok_or("loc-hex 含非法字符")?;
-        let lo = (hb[i + 1] as char).to_digit(16).ok_or("loc-hex 含非法字符")?;
+        let hi = (hb[i] as char).to_digit(16).ok_or("loc-hex contains an invalid character")?;
+        let lo = (hb[i + 1] as char).to_digit(16).ok_or("loc-hex contains an invalid character")?;
         loc.push((hi * 16 + lo) as u8);
         i += 2;
     }
-    println!("location {} 字节: {}", loc.len(), hex.to_lowercase());
+    println!("location {} bytes: {}", loc.len(), hex.to_lowercase());
 
     let mut data: Vec<u8> = Vec::new();
     let mut offset = start_offset;
@@ -580,11 +580,11 @@ pub fn cmd_raw_getfile(
         wf.int(limit);
         let raw = conn.invoke(&wf.build())?;
         if raw.len() < 4 {
-            return Err("upload.getFile 响应过短".to_string());
+            return Err("upload.getFile response too short".to_string());
         }
         let c = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
         if c != 0x096A18D5 {
-            return Err(format!("未预期响应 0x{:08X}", c));
+            return Err(format!("unexpected response 0x{:08X}", c));
         }
         let mut rr = TLReader::new(&raw[4..]);
         let _ftype = rr.ctor().map_err(|e| e.to_string())?;
@@ -597,20 +597,20 @@ pub fn cmd_raw_getfile(
         }
         offset += got;
         if data.len() > max_bytes {
-            return Err(format!("超过 {} 字节上限，中止", max_bytes));
+            return Err(format!("exceeded the {} byte limit, aborting", max_bytes));
         }
     }
     if data.is_empty() {
-        return Err("下载到 0 字节".to_string());
+        return Err("downloaded 0 bytes".to_string());
     }
     if !out_path.is_empty() {
-        fs::write(out_path, &data).map_err(|e| format!("写 {} 失败: {}", out_path, e))?;
-        println!("已写入 {} ({} 字节)", out_path, data.len());
+        fs::write(out_path, &data).map_err(|e| format!("failed to write {}: {}", out_path, e))?;
+        println!("wrote {} ({} bytes)", out_path, data.len());
     }
-    // 打印前 32 字节十六进制，便于判断文件类型
+    // Print the first 32 bytes as hex so the file type is visible
     let head = &data[..data.len().min(32)];
     println!(
-        "前 {} 字节: {}",
+        "first {} bytes: {}",
         head.len(),
         head.iter().map(|b| format!("{:02x}", b)).collect::<String>()
     );
@@ -620,9 +620,9 @@ pub fn cmd_raw_getfile(
 
 
 
-/// 流式下载到文件：先写 `<path>.part`，取完再 rename。
-/// 每 8MB 往 stderr 打一行进度 —— 大文件（几百 MB）下载时能看出进程还活着。
-/// 上限 1900MB（upload.getFile 的 offset 是 int32，超 2GB 会溢出）。
+/// Stream a download to a file: write `<path>.part` first, then rename when the transfer finishes.
+/// Every 8MB, print one progress line on stderr so a large download (hundreds of MB) shows the process is alive.
+/// Cap 1900MB (upload.getFile offset is an int32 and overflows past 2GB).
 pub(super) fn download_to_file(
     conn: &mut PotatoConnection,
     loc: &MediaLoc,
@@ -631,17 +631,17 @@ pub(super) fn download_to_file(
 ) -> Result<(u64, String), String> {
     const CHUNK: i32 = 512 * 1024;
     const REPORT_EVERY: u64 = 8 * 1024 * 1024;
-    // upload.getFile 的 offset 在线上是 4 字节。按无符号解释时上限 4GB
-    // （Telegram Premium 的 4GB 文件即靠无符号 offset 实现）；
-    // 服务端若当有符号处理，>2GB 处会直接 404 —— 下面的错误分支会明说。
+    // upload.getFile's offset is 4 bytes on the wire. Read as unsigned, the limit is 4GB
+    // (Telegram Premium's 4GB files rely on an unsigned offset).
+    // If the server treats it as signed, offsets past 2GB return 404 — the error branch below says so.
     const MAX_BYTES: u64 = 4_290_000_000;
 
     let part = format!("{}.part", path);
     if let Some(parent) = std::path::Path::new(path).parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建目录 {} 失败: {}", parent.display(), e))?;
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create directory {}: {}", parent.display(), e))?;
     }
-    // 2026-11-19 增强：断点续传 —— .part 已存在且小于声明大小时从断点继续，
-    // 大文件（几百 MB）网络抖动不用从头重下。photo 的 size 也带，同样适用。
+    // 2026-11-19: resume — if .part exists and is smaller than the declared size, continue from that point.
+    // A large file (hundreds of MB) does not restart after a network blip. Photo sizes are carried too, so the same rule applies.
     let mut resume_from: u64 = 0;
     if let Ok(meta) = fs::metadata(&part) {
         let part_len = meta.len();
@@ -649,16 +649,16 @@ pub(super) fn download_to_file(
         if total_declared > 0 && part_len > 0 && part_len < total_declared {
             resume_from = part_len;
             eprintln!(
-                "  {} 发现断点 {}（{:.1} MB），从断点续传",
+                "  {} resume point found at {} ({:.1} MB), resuming",
                 tag,
                 part,
                 part_len as f64 / 1048576.0
             );
         } else if part_len >= total_declared && total_declared > 0 {
-            // .part 已到（或超过）声明大小：视为已下完，直接进入 rename 流程
+            // .part has reached (or passed) the declared size: treat it as finished and go straight to rename
             resume_from = part_len;
         } else if total_declared == 0 && part_len > 0 {
-            // 大小未知（异常响应），续传可能拼错文件 —— 从头下
+            // Size is unknown (a bad response); resuming could splice the wrong file — start over
             let _ = fs::remove_file(&part);
         }
     }
@@ -666,18 +666,18 @@ pub(super) fn download_to_file(
         fs::OpenOptions::new()
             .append(true)
             .open(&part)
-            .map_err(|e| format!("打开断点 {} 失败: {}", part, e))?
+            .map_err(|e| format!("failed to open resume file {}: {}", part, e))?
     } else {
-        fs::File::create(&part).map_err(|e| format!("创建 {} 失败: {}", part, e))?
+        fs::File::create(&part).map_err(|e| format!("failed to create {}: {}", part, e))?
     };
     let total = loc.size.max(0) as u64;
     let mut written: u64 = resume_from;
-    // 无符号递增：>2GB 文件需要 offset 落在 0x8000_0000..0xFFFF_FFFF 区段
+    // Unsigned increment: a file past 2GB needs offsets in 0x8000_0000..0xFFFF_FFFF
     let mut offset: u32 = resume_from as u32;
     let mut next_report: u64 = resume_from + REPORT_EVERY;
 
     let run = (|| -> Result<(), String> {
-        // 断点已达到声明大小：跳过下载循环，直接走 rename
+        // The resume point already reached the declared size: skip the download loop and rename
         if total > 0 && written >= total {
             return Ok(());
         }
@@ -685,20 +685,20 @@ pub(super) fn download_to_file(
             let mut wf = TLWriter::new();
             wf.ctor(schema::find_ctor("upload.getFile").unwrap());
             wf.buf.extend_from_slice(&loc.location);
-            // offset 字段是 4 字节；u32 直接按位截断写入（>2GB 时 byte 序与无符号一致）
+            // The offset field is 4 bytes; write the u32 by truncating bits (past 2GB the byte order matches the unsigned value)
             wf.int(offset as i32);
             wf.int(CHUNK);
             let chunk_raw = match conn.invoke(&wf.build()) {
                 Ok(v) => v,
-                Err(e) if e.contains("超时") => {
+                Err(e) if e.contains("timed out") => {
                     return Err(format!(
-                        "下载超时（25s 无回包）：location 不被服务端认可或网络已断。原始错误：{}",
+                        "download timed out (no reply for 25s): the location was rejected by the server or the network dropped. original error: {}",
                         e
                     ));
                 }
                 Err(e) if e.contains("404") && offset >= 0x8000_0000 => {
                     return Err(format!(
-                        "已下 {} 字节后服务端返回 404：该服务端把 offset 当**有符号 32 位**处理，                         2GB 之后的区段不可寻址 —— 这个文件（{:.1} MB）超过它支持的单文件下载上限。",
+                        "after {} bytes the server returned 404: it treats offset as a signed 32-bit value, so the range past 2GB is not addressable — this file ({:.1} MB) exceeds the single-file download limit it supports.",
                         written,
                         loc.size as f64 / 1048576.0
                     ));
@@ -706,14 +706,14 @@ pub(super) fn download_to_file(
                 Err(e) => return Err(e),
             };
             if chunk_raw.len() < 4 {
-                return Err("upload.getFile 返回空响应".to_string());
+                return Err("upload.getFile returned an empty response".to_string());
             }
             let c = u32::from_le_bytes([chunk_raw[0], chunk_raw[1], chunk_raw[2], chunk_raw[3]]);
             if c == types::C_MEDIA_EMPTY {
                 break;
             }
             if c != 0x096A18D5 {
-                return Err(format!("upload.getFile 未预期响应 0x{:08X}", c));
+                return Err(format!("upload.getFile unexpected response 0x{:08X}", c));
             }
             let mut rr = TLReader::new(&chunk_raw[4..]);
             rr.ctor().map_err(|e| e.to_string())?;
@@ -722,7 +722,7 @@ pub(super) fn download_to_file(
             if bytes.is_empty() {
                 break;
             }
-            f.write_all(&bytes).map_err(|e| format!("写 {} 失败: {}", part, e))?;
+            f.write_all(&bytes).map_err(|e| format!("failed to write {}: {}", part, e))?;
             let got = bytes.len();
             written += got as u64;
             offset = offset.wrapping_add(got as u32);
@@ -730,18 +730,18 @@ pub(super) fn download_to_file(
                 next_report += REPORT_EVERY;
                 if total > 0 {
                     eprintln!(
-                        "  {} 下载中 {:.1}/{:.1} MB ({:.1}%)",
+                        "  {} downloading {:.1}/{:.1} MB ({:.1}%)",
                         tag,
                         written as f64 / 1048576.0,
                         total as f64 / 1048576.0,
                         written as f64 * 100.0 / total as f64
                     );
                 } else {
-                    eprintln!("  {} 下载中 {:.1} MB", tag, written as f64 / 1048576.0);
+                    eprintln!("  {} downloading {:.1} MB", tag, written as f64 / 1048576.0);
                 }
             }
             if written > MAX_BYTES {
-                return Err(format!("文件超过 {} MB（int32 offset 上限），已中止", MAX_BYTES / 1048576));
+                return Err(format!("file exceeds {} MB (int32 offset limit), aborted", MAX_BYTES / 1048576));
             }
             if (got as i32) < CHUNK {
                 break;
@@ -756,20 +756,20 @@ pub(super) fn download_to_file(
         let _ = fs::remove_file(&part);
         return Err(e);
     }
-    f.flush().map_err(|e| format!("flush {} 失败: {}", part, e))?;
+    f.flush().map_err(|e| format!("failed to flush {}: {}", part, e))?;
     drop(f);
     if written == 0 {
         let _ = fs::remove_file(&part);
-        return Err("下载到的内容为空".to_string());
+        return Err("downloaded content is empty".to_string());
     }
     if total > 0 && written != total {
-        eprintln!("  ⚠️ 大小不符：声明 {} 字节，实收 {} 字节（文件已保留，请人工核对）", total, written);
+        eprintln!("  ⚠️ size mismatch: declared {} bytes, received {} bytes (file kept; please verify)", total, written);
     }
 
-    // 2026-11-18：photo 的扩展名按**实际字节魔数**纠正
-    // （photoSize.type 不含格式信息，原来一律存 .jpg，PNG/WebP/GIF 全被改名错）。
-    // 2026-11-19 修：以前 `path.trim_end_matches(loc.ext)` 会把重复后缀剥过头
-    // （如 "a.jpg.jpg" → "a."），现在按 file_stem 正规改名。
+    // 2026-11-18: correct a photo extension from the actual byte magic
+    // (photoSize.type has no format, so everything used to be stored as .jpg and PNG/WebP/GIF were misnamed).
+    // 2026-11-19: `path.trim_end_matches(loc.ext)` used to strip a repeated suffix too far
+    // (for example "a.jpg.jpg" became "a."). Rename from file_stem instead.
     let mut final_path = path.to_string();
     if loc.filename.is_none() && loc.desc == "photo" {
         if let Ok(mut f) = fs::File::open(&part) {
@@ -796,7 +796,7 @@ pub(super) fn download_to_file(
     }
 
     fs::rename(&part, &final_path)
-        .map_err(|e| format!("rename {} → {} 失败: {}", part, final_path, e))?;
+        .map_err(|e| format!("failed to rename {} -> {}: {}", part, final_path, e))?;
     Ok((written, final_path))
 }
 

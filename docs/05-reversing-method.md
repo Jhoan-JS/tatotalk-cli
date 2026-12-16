@@ -1,90 +1,92 @@
-# 05 · 逆向方法论
+# 05 · Reversing method
 
-> 记录**如何分析与验证协议**，可用于后续版本迭代或同类 IM 客户端的协议研究。
+> How the protocol was analyzed and checked. The same steps apply to a later client build, or to a similar IM client.
 
 ---
 
-## 1. 目标选择：为什么先看 Linux 版
+## 1. Target choice: why the Linux build comes first
 
-| 版本 | 大小 | 符号 | 适用性 |
+| Build | Size | Symbols | Use |
 | :--- | :--- | :--- | :--- |
-| Windows `Potato.exe` | ~61 MB | **无**（加壳保护） | 运行时内存扫描与 Frida Hook 验证 |
-| Linux Desktop ELF | ~84–96 MB | **保留完整符号** | 静态反汇编首选 |
-| Android APK | 较小 | 部分 | 提取 `api_id` 与基础配置 |
+| Windows `Potato.exe` | ~61 MB | **none** (packed) | Runtime memory scans and Frida hook checks |
+| Linux Desktop ELF | ~84–96 MB | **full symbols kept** | First choice for static disassembly |
+| Android APK | smaller | partial | Extract `api_id` and basic config |
 
-**关键决策**：优先分析带完整符号的 Linux 版本，可以直接定位 `pt::TLS::init`、`MTP::Instance`、`MTP*::read/write` 与 `Local::readKeyData` 等函数名；Windows 客户端主要用于运行时动态抓包与内存验证。
+**Decision:** start with the Linux build that still has symbols. Function names such as `pt::TLS::init`, `MTP::Instance`, `MTP*::read/write`, and `Local::readKeyData` can be found directly. The Windows client is for runtime captures and memory checks.
 
 ---
 
-## 2. 常用工具链
+## 2. Toolchain
 
-| 工具 | 用途 |
+| Tool | Use |
 | :--- | :--- |
-| `objdump -d` | 反汇编 Linux ELF（直接带 C++ mangled 符号） |
-| `pefile` / `capstone` | Windows PE 解析与静态反汇编 |
-| `frida` | 运行时 Hook，抓取序列化前的结构体真值 |
-| `ReadProcessMemory` | 只读进程内存（定位 256B `auth_key` 或对照会话状态） |
-| `rizin` / `ghidra` | 交互式交叉引用与类型恢复 |
+| `objdump -d` | Disassemble the Linux ELF (C++ mangled symbols included) |
+| `pefile` / `capstone` | Parse a Windows PE and disassemble it statically |
+| `frida` | Runtime hooks that capture struct values before they are serialized |
+| `ReadProcessMemory` | Read-only process memory (locate the 256-byte `auth_key`, or compare session state) |
+| `rizin` / `ghidra` | Interactive cross-references and type recovery |
 
 ---
 
-## 3. 定位函数的套路
+## 3. Finding a function
 
-1. **从字符串找交叉引用**：搜索 `req_pq_multi` 等 MTProto 关键字，定位核心会话类。
-2. **从稀疏构造器常量定位**：从已知 schema 中挑稀有构造器（如 `help.getConfig#C4F9186B`），在 `.text` 段搜索小端字节序 `6B 18 F9 C4`，即可落到对应的 `read` / `write` 方法。
-3. **从 vtable 找多态方法**：C++ TL 对象方法集中在 vtable 前几个槽位。
-
----
-
-## 4. 运行时获取关键要素
-
-### 4.1 `auth_key`（只读启发式扫描）
-
-做法：只读 `ReadProcessMemory`，不修改目标进程任何字节或指令。
-
-由于固定全局变量地址随客户端版本升级会变化，`scripts/extract-authkey.py` 采用**只读堆页启发式扫描**：
-在 `MEM_PRIVATE` + `PAGE_READWRITE` 内存页中，寻找满足以下自洽条件的 256 字节密钥块：
-1. 紧邻该 256 字节前后 8 字节存在 `SHA1(cand)[12:20]`（即 `auth_key_id`）；
-2. 256 字节香农熵 ≥ 7.2（过滤零页与低熵填充）。
-
-提取后仅保留该 256 字节至 `$TATOTALK_HOME/authkey.bin`，后续全部走纯 socket 通信，无需重启或注入 GUI。
-
-### 4.2 `server_salt` 与传输层
-
-- **`server_salt` 无需从内存读取**：首包发送 `ping` 后，服务端必然通过 `bad_server_salt#EDAB447B` 或 `new_session_created#9EC20908` 下发有效盐。
-- **TLS 符号排查原则**：先用最小 socket 客户端实测端口行为，再决定是否反汇编传输层；不要仅凭静态符号 `pt::TLS` 假定走 TLS。
+1. **Cross-reference from a string.** Search for MTProto keywords such as `req_pq_multi` to land on the core session class.
+2. **Search for a rare constructor.** Pick an uncommon ctor from the known schema (for example `help.getConfig#C4F9186B`) and search `.text` for the little-endian bytes `6B 18 F9 C4`. That lands on the matching `read` / `write`.
+3. **Follow the vtable.** C++ TL object methods sit in the first few vtable slots.
 
 ---
 
-## 5. 逐字节验证法
+## 4. Reading key values at runtime
 
-1. 发送或触发一条**已知内容**的消息，抓取密文解密后的原始字节流；
-2. 对照反汇编出的 `read` 函数逐字段推算偏移；
-3. 用已知字符串长度（如 42 字节 ASCII 文本 `0x2A`）和已知时间戳反向验证每一个字段；
-4. 若某个变长尾部存在未解出的 gating 条件，遵循「**宁可截断也不要错位**」，利用外层容器的构造器边界跳过，避免污染后续记录。
+### 4.1 `auth_key` (read-only heuristic scan)
+
+Use read-only `ReadProcessMemory`. Do not patch any byte or instruction in the target process.
+
+A fixed global address moves when the client is updated, so `scripts/extract-authkey.py` does a **read-only scan of heap pages**.
+Inside `MEM_PRIVATE` + `PAGE_READWRITE` pages it looks for a 256-byte key block that satisfies both checks:
+
+1. The 8 bytes immediately before or after that block equal `SHA1(cand)[12:20]` (the `auth_key_id`).
+2. Shannon entropy of the 256 bytes is at least 7.2 (this drops zero pages and low-entropy padding).
+
+Write the chosen 256 bytes to `$TATOTALK_HOME/authkey.bin` (or `%APPDATA%\tatotalk-cli\authkey.bin`). The process often holds several candidates; use `--index`, `--key-id`, or `--save-all` when the first one is wrong. Everything after that is a plain socket. The GUI does not need a restart or an injection.
+
+### 4.2 `server_salt` and the transport
+
+- **Do not read `server_salt` from memory.** After the first `ping`, the server always delivers a valid salt in `bad_server_salt#EDAB447B` or `new_session_created#9EC20908`.
+- **How to treat a TLS symbol.** Probe the port with a minimal socket client before disassembling the transport. Do not assume TLS from the static symbol `pt::TLS` alone.
 
 ---
 
-## 6. 常见死路对照
+## 5. Byte-by-byte checks
 
-| 死路 | 原因 | 正确做法 |
+1. Send or trigger a message with **known content**, then capture the plaintext after decryption.
+2. Walk the disassembled `read` function and compute each field offset.
+3. Check each field against a known string length (for example 42-byte ASCII text, `0x2A`) and a known timestamp.
+4. If a variable-length tail has an unknown gating condition, **truncate rather than shift**. Skip using the outer container's constructor boundary so later records stay intact.
+
+---
+
+## 6. Dead ends
+
+| Dead end | Why it fails | What to do instead |
 | :--- | :--- | :--- |
-| 死磕加壳版 Windows 二进制脱壳 | 成本极高 | 改用带符号的 Linux 版本分析 TL 布局 |
-| 试图从内存硬读 `server_salt` | 盐会动态过期 | 握手时接住 `bad_server_salt` 自动更新 |
-| 试图实现 `pt::TLS` | 不参与客户端-DC 传输 | 直接使用标准 `obfuscated2` |
-| 全盘解析所有媒体子类型 | 变体过多 | 解析核心字段后按外层边界容错跳过 |
+| Unpacking the packed Windows binary | Very expensive | Read the TL layout from the symbolized Linux build |
+| Reading `server_salt` straight out of memory | The salt expires on its own | Catch `bad_server_salt` during the handshake and update it |
+| Implementing `pt::TLS` | It is not on the client-to-DC path | Use standard `obfuscated2` |
+| Fully parsing every media subtype | Too many variants | Parse the core fields, then skip to the outer boundary |
 
 ---
 
-## 7. 验证判据：怎么证明「协议真的通了」
+## 7. Pass criteria: proving the protocol actually works
 
-**「TCP 建连成功」或「收到字节」不代表协议正确**。有效的判据必须具备**自证性**：
+**A successful TCP connect, or receiving some bytes, does not mean the protocol is correct.** A useful check has to **prove itself**:
 
 ```python
-# 服务端回包解密后，内层的 auth_key_id 必须等于本地 auth_key 计算出的 key_id
+# After decrypting the server reply, the inner auth_key_id must equal
+# the key_id computed from the local auth_key
 plain = dec.decrypt(cipher)
 akid  = struct.unpack_from("<Q", plain[1:9])[0]
 assert akid == EXPECTED_KEY_ID  # struct.unpack("<Q", sha1(auth_key)[12:20])[0]
 ```
 
-此外，在静态分析阶段「凭印象」假设常量（例如假设 `hdr[56:60] = 0xEFEFEFEF`）极易踩坑，**任何常量结论必须回二进制做全量字节/指令搜索验证**。
+Guessing a constant during static analysis (for example assuming `hdr[56:60] = 0xEFEFEFEF`) is a common miss. **Every constant has to be confirmed by a full byte or instruction search of the binary.**

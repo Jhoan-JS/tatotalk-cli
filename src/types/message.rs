@@ -8,7 +8,7 @@ pub fn parse_messages_container(raw: &[u8]) -> Result<Vec<MessageItem>, String> 
     let ctor = r.ctor().map_err(|e| e.to_string())?;
 
     if ctor != C_MESSAGES_MESSAGES && ctor != C_MESSAGES_SLICE && ctor != C_MESSAGES_CHANNEL_HISTORY {
-        return Err(format!("不是合法消息容器: 0x{:08X}", ctor));
+        return Err(format!("not a valid messages container: 0x{:08X}", ctor));
     }
 
     if ctor == C_MESSAGES_SLICE {
@@ -21,13 +21,13 @@ pub fn parse_messages_container(raw: &[u8]) -> Result<Vec<MessageItem>, String> 
 
     let vec_ctor = r.ctor().map_err(|e| e.to_string())?;
     if vec_ctor != C_VECTOR {
-        return Err(format!("期望 vector 0x1CB5C415, 实际 0x{:08X}", vec_ctor));
+        return Err(format!("expected vector 0x1CB5C415, got 0x{:08X}", vec_ctor));
     }
 
     let _count = r.int().map_err(|e| e.to_string())? as usize;
     let body_start = r.pos;
 
-    // 按消息构造器 0x81FF9C4A / 0x44F9B43D 切分消息记录
+    // Split message records on constructors 0x81FF9C4A / 0x44F9B43D
     let ctor_b1 = C_MESSAGE.to_le_bytes();
     let ctor_b2 = C_MESSAGE_V2.to_le_bytes();
     let mut starts = Vec::new();
@@ -53,18 +53,18 @@ pub fn parse_messages_container(raw: &[u8]) -> Result<Vec<MessageItem>, String> 
     Ok(out)
 }
 
-/// 从 messages 容器响应（messages.messages / slice / channelHistory）里
-/// 抽出尾部 chats + users 向量中的实体（名字 + access_hash）。
+/// Pull entities (name + access_hash) from the trailing chats + users vectors
+/// of a messages container (messages.messages / slice / channelHistory).
 ///
-/// 布局依据 docs/03-tl-wire-format.md §7：
+/// Layout per docs/03-tl-wire-format.md §7:
 ///   messages.messages#8C718E87 = messages:vector + chats + users
-/// 消息记录是变长的，无法精确走位，所以沿用本仓库已验证的
-/// 「构造器扫描 + 严格读校验」路线（同 parse_user_dict / scan_entity_starts）：
+/// Message records are variable-length, so exact walking is impossible. Use the
+/// repo's verified "scan constructors + strict read check" path (same as parse_user_dict / scan_entity_starts):
 ///   · user#2E13F4C3:      ctor | flags | id | [flags.0:access_hash] | [flags.1:first_name] | [flags.2:last_name] | [flags.3:username]
 ///   · user#BCB626C1:      ctor | flags | f_04 | id | access_hash | first_name
 ///   · channel#450B7115:   ctor | flags | id | access_hash | title
-/// 误报防线：字段必须读通 + id>0 + access_hash>0 + 名字严格 UTF-8 且非空；
-/// 消息正文/媒体二进制里恰好落出这种形状的概率可以忽略。
+/// False-positive guard: the fields must parse, id>0, access_hash>0, and the name must be strict non-empty UTF-8.
+/// Message body / media bytes almost never form that shape by chance.
 
     fn extract_media_caption(record: &[u8], from: usize) -> Option<String> {
     let tail = 0x4F2B9479u32.to_le_bytes();
@@ -73,12 +73,12 @@ pub fn parse_messages_container(raw: &[u8]) -> Result<Vec<MessageItem>, String> 
         if record[k..k + 4] == tail {
             break;
         }
-        k += 4; // 占位与 TL 字段都是 4 字节对齐，按 4 步进扫
+        k += 4; // sentinels and TL fields are 4-byte aligned; scan in steps of 4
     }
     if k + 4 > record.len() {
-        return None; // 没找到尾占位
+        return None; // trailing sentinel not found
     }
-    // 从占位位置往回跳对齐 padding（最多 3 字节）
+    // Walk back over alignment padding from the sentinel (at most 3 bytes)
     let mut end = k;
     let mut skipped = 0;
     while end > 0 && record[end - 1] == 0 && skipped < 3 {
@@ -88,10 +88,11 @@ pub fn parse_messages_container(raw: &[u8]) -> Result<Vec<MessageItem>, String> 
     if end == 0 {
         return None;
     }
-    // 反推 TL string：内容结束于 end，枚举内容长度 len，
-    // 要求长度前缀正好落在内容前（1 字节前缀：record[p]==len；4 字节：record[p]==0xFE），
-    // 且整段是合法 UTF-8。photo(27B) / document(17B) 两路已字节级验证。
-    // 1 字节前缀（len 1..=253）
+    // Recover the TL string: content ends at `end`. Try each content length `len`
+    // and require the length prefix to sit immediately before it
+    // (1-byte prefix: record[p]==len; 4-byte: record[p]==0xFE),
+    // and the span must be valid UTF-8. Both the photo (27B) and document (17B) paths were checked at the byte level.
+    // 1-byte prefix (len 1..=253)
     for len in 2usize..=253.min(end.saturating_sub(1)) {
         let ppos = end - len - 1;
         if record[ppos] as usize != len {
@@ -103,7 +104,7 @@ pub fn parse_messages_container(raw: &[u8]) -> Result<Vec<MessageItem>, String> 
             }
         }
     }
-    // 4 字节前缀（0xFE + 24 位，len 254..=4096）
+    // 4-byte prefix (0xFE + 24-bit length, len 254..=4096)
     let max4 = 4096.min(end.saturating_sub(4));
     for len in 254..=max4 {
         let ppos = end.checked_sub(len + 4)?;
@@ -139,7 +140,7 @@ pub(super) fn parse_single_message(record: &[u8]) -> Result<MessageItem, String>
         let fid = r.uint().map_err(|e| e.to_string())?; // from_id
         (sid, rid, fid)
     } else {
-        // message#44F9B43D (标准 Layer 布局，无假 static_id=16；flags.8=0x100 控制 from_id)
+        // message#44F9B43D (standard Layer layout, no fake static_id=16; flags.8=0x100 gates from_id)
         let rid = r.uint().map_err(|e| e.to_string())?;
         let fid = if (flags & 0x100) != 0 {
             r.uint().map_err(|e| e.to_string())?
@@ -150,15 +151,15 @@ pub(super) fn parse_single_message(record: &[u8]) -> Result<MessageItem, String>
     };
     let peer = read_peer(&mut r).map_err(|e| e.to_string())?;
 
-    // 2026-11-19：fwd_header（flags bit2）里的 from_id 抓出来供显示（0 = 非转发）。
-    // 以前只跳过 —— 转发消息看不出是谁转来的。
+    // 2026-11-19: capture from_id inside fwd_header (flags bit2) for display (0 = not a forward).
+    // It used to be skipped, so forwards hid their source.
     let mut fwd_from: u32 = 0;
-    // 检查是否有 fwd_header
+    // Check for fwd_header
     if (flags & 4) != 0 {
         r.int().ok(); // ctor
         let fwd_flags = r.int().unwrap_or(0);
         if (fwd_flags & 1) != 0 {
-            fwd_from = r.uint().unwrap_or(0); // from_id（本方案里是裸 int，已按下游字段对齐验证）
+            fwd_from = r.uint().unwrap_or(0); // from_id (a bare int in this layout; alignment with the following fields was verified)
         } else {
             r.int().ok();
         }
@@ -168,12 +169,12 @@ pub(super) fn parse_single_message(record: &[u8]) -> Result<MessageItem, String>
         if (fwd_flags & 8) != 0 { r.int().ok(); }
         if (fwd_flags & 16) != 0 { r.ulong().ok(); }
     }
-    // 字节验证（对称性校验）：
-    //   #48 jpg  flags=0x302（无 bit3）→ peer 后第一 int = date
-    //   #47 转发 flags=0x306（无 bit3）→ peer 后第一 int = fwd_header 开头
-    //   #46 回复 flags=0x8010A（有 bit3）→ peer 后第一 int = 40 = reply_to_msg_id
-    // 结论：bit3 置位时 peer 后第一个 int 是 reply_to_msg_id（以前当无名 f_28 吞掉，
-    // 回复关系在输出里丢失）；非 reply 消息该位置就是 date。
+    // Byte check (symmetry):
+    //   #48 jpg   flags=0x302 (no bit3) → first int after peer = date
+    //   #47 forward flags=0x306 (no bit3) → first int after peer = start of fwd_header
+    //   #46 reply flags=0x8010A (bit3 set) → first int after peer = 40 = reply_to_msg_id
+    // When bit3 is set, the first int after peer is reply_to_msg_id (previously swallowed
+    // as an unnamed f_28, so reply links were dropped). Otherwise that slot is date.
     let mut reply_to: Option<u32> = None;
     if (flags & 2048) != 0 { r.int().ok(); }
     if (flags & 8) != 0 {
@@ -183,18 +184,18 @@ pub(super) fn parse_single_message(record: &[u8]) -> Result<MessageItem, String>
     let date_unix = r.uint().map_err(|e| e.to_string())?;
     let mut text = r.string().unwrap_or_default();
 
-    // 媒体判断：**不能只看 flags.1**。
+    // Media check: flags.1 alone is not enough.
     //
-    // 实测（2026-11-13，34 条消息逐条比对）：
-    //   flags=0x302 → text="" → 后面 0xB5223B0F (mediaPhoto)   ← 真媒体
-    //   flags=0x302 → text="" → 后面 0x7C4414D3 (mediaDocument) ← 真媒体
-    //   flags=0x102 → text="x" → 后面 0x4F2B9479               ← **不是媒体**
-    //   flags=0x102 → text="对啊" → 后面 0x4F2B9479            ← **不是媒体**
-    //   flags=0x108 → text="功能维护中..." → 0x4F2B9479         ← bit1=0，也不是
+    // Observed (2026-11-13, 34 messages compared one by one):
+    //   flags=0x302 → text="" → followed by 0xB5223B0F (mediaPhoto)    ← real media
+    //   flags=0x302 → text="" → followed by 0x7C4414D3 (mediaDocument) ← real media
+    //   flags=0x102 → text="x" → followed by 0x4F2B9479                ← not media
+    //   flags=0x102 → text="yeah" → followed by 0x4F2B9479             ← not media
+    //   flags=0x108 → text="under maintenance..." → 0x4F2B9479        ← bit1=0, also not media
     //
-    // 0x4F2B9479 是每条消息尾部的固定占位（ValueFalse/空槽之类），
-    // 如果按 bit1 判就会把普通文本消息全标成 [媒体]（82/200 条误报）。
-    // 所以判据是：bit1 置位 **且** 紧跟的构造器确实是已知 messageMedia*。
+    // 0x4F2B9479 is a fixed sentinel at the end of every message (ValueFalse / empty slot).
+    // Judging by bit1 alone labels ordinary text as [media] (82/200 false positives).
+    // Rule: bit1 is set AND the following constructor is a known messageMedia*.
     let mut media = String::new();
     let mut media_ctor = 0u32;
     if (flags & 0x200) != 0 {
@@ -203,10 +204,10 @@ pub(super) fn parse_single_message(record: &[u8]) -> Result<MessageItem, String>
                 media_ctor = mc;
                 media = media_placeholder(mc).to_string();
                 let media_pos = r.pos;
-                // 图片：走 photo_meta 读真实宽高与大小（不可喂给 document_meta，否则把 sizes 误当文件大小）
+                // Photo: photo_meta reads real width, height, and size (do not feed it to document_meta; that treats sizes as a file size)
                 if mc == C_MEDIA_PHOTO {
                     if let Some((w, h, sz)) = photo_meta(&record[media_pos..]) {
-                        let mut desc = "[图片]".to_string();
+                        let mut desc = "[photo]".to_string();
                         if w > 0 && h > 0 {
                             desc.push_str(&format!(" {}x{}", w, h));
                         }
@@ -218,16 +219,16 @@ pub(super) fn parse_single_message(record: &[u8]) -> Result<MessageItem, String>
                         media = desc;
                     }
                 } else if mc == C_MEDIA_DOCUMENT {
-                    // 文件：补真实文件名与大小
+                    // File: attach the real filename and size
                     if let Some((mime, msize, fname)) = document_meta(&record[media_pos..]) {
                         let label = if mime.starts_with("image/") {
-                            "图片"
+                            "photo"
                         } else if mime.starts_with("video/") {
-                            "视频"
+                            "video"
                         } else if mime.starts_with("audio/") {
-                            "音频"
+                            "audio"
                         } else {
-                            "文件"
+                            "file"
                         };
                         let mut desc = format!("[{}]", label);
                         if let Some(f) = fname.as_ref() {
@@ -242,10 +243,10 @@ pub(super) fn parse_single_message(record: &[u8]) -> Result<MessageItem, String>
                         media = desc;
                     }
                 }
-                // Potato 把媒体说明文字（caption）存在 **media 对象尾部**，
-                // 紧贴消息尾部固定占位 0x4F2B9479 之前；message.text 恒空。
-                // 以前只读 message.text，带说明的图/文件显示成裸 [图片]/[文件]，
-                // caption 被吞。这里从尾占位反向解出 TL string 并拼进 text。
+                // Potato stores the media caption at the tail of the media object,
+                // immediately before the fixed message sentinel 0x4F2B9479; message.text is always empty.
+                // Reading only message.text showed captioned photos/files as bare [photo]/[file]
+                // and dropped the caption. Recover the TL string backwards from the sentinel and append it to text.
                 if matches!(mc, 0xB5223B0F | 0x7C4414D3) {
                     let media_pos = r.pos;
                     if let Some(cap) = extract_media_caption(record, media_pos) {

@@ -11,31 +11,33 @@ use crate::types;
 use super::*;
 
 // ---------------------------------------------------------------------------
-// 7. send_media (图片/文件发送)
+// 7. send_media (photo/file send)
 // ---------------------------------------------------------------------------
-/// 发送本地图片/文件。
+/// Send a local photo or file.
 ///
-/// `photo_only = true`（`send-photo` 子命令）：
-///   强制走 `inputMediaUploadedPhoto#2F37E231` —— 图片专用路径，
-///   报文形状 `flags:int | file:InputFile | caption:string`。
+/// `photo_only = true` (`send-photo`):
+///   Force `inputMediaUploadedPhoto#2F37E231`, the photo-only path.
+///   Body shape: `flags:int | file:InputFile | caption:string`.
 ///
-/// `photo_only = false`（`send-media` 子命令）：
-///   按扩展名自动判定。图片走 photo 路径；其它走
-///   `inputMediaUploadedDocument#E39621FD`（带 mime_type + attributes）。
-/// media 是否属于期望类别。占位可能是裸 `[文件]`，也可能带元信息 `[文件] name 22 B`
-/// —— 只做相等比较会把带文件名的媒体判成「不匹配」（2026-11-19 实测踩到）。
+/// `photo_only = false` (`send-media`):
+///   Choose by extension. Images take the photo path; everything else uses
+///   `inputMediaUploadedDocument#E39621FD` (mime_type + attributes).
+/// Whether media is in the expected class. The placeholder may be a bare `[file]`,
+/// or it may carry metadata `[file] name 22 B`. Equality alone treats a named
+/// media item as a mismatch (hit in production on 2026-11-19).
 pub(super) fn media_matches(media: &str, want: &str) -> bool {
     media == want
         || media.starts_with(&format!("{} ", want))
-        || media.starts_with("[图片]")
-        || media.starts_with("[文件]")
-        || media.starts_with("[视频]")
-        || media.starts_with("[音频]")
+        || media.starts_with("[photo]")
+        || media.starts_with("[file]")
+        || media.starts_with("[video]")
+        || media.starts_with("[audio]")
 }
 
-/// 回读最近 30 条，找 id > before 且 media 匹配的新消息（带退避重试）。
-/// 发送类命令统一用它拿 real_id：即使 updates 里已带新消息，回执里也要给出 real_id，
-/// 否则用户没法紧接着 edit/delete（send-media 曾长期输出 "real_id":null）。
+/// Reread the latest 30 messages and find one with id > before whose media matches (backoff retries).
+/// Send commands use this to obtain real_id. Even when updates already contain the new
+/// message, the receipt must include real_id, or the user cannot edit/delete next
+/// (send-media used to print "real_id":null for a long time).
 fn find_new_media_id(
     conn: &mut PotatoConnection,
     spec: &str,
@@ -84,10 +86,10 @@ pub fn cmd_send_media(
     as_json: bool,
 ) -> Result<(), String> {
     let caption = trim_msg_trailing(caption);
-    let file_bytes = fs::read(file_path).map_err(|e| format!("读取文件 '{}' 失败: {}", file_path, e))?;
-    // 2026-11-18：空文件上传服务端回 400 INTERNAL（报错不可读）→ 本地就拦掉。
+    let file_bytes = fs::read(file_path).map_err(|e| format!("failed to read file '{}': {}", file_path, e))?;
+    // 2026-11-18: an empty upload gets 400 INTERNAL (unreadable error), so reject it locally.
     if file_bytes.is_empty() {
-        return Err(format!("文件 '{}' 是空文件（0 字节），服务端不接受空上传。", file_path));
+        return Err(format!("file '{}' is empty (0 bytes); the server rejects empty uploads.", file_path));
     }
     let (spec, access_hash) = resolve_or_name(conn, peer_arg)?;
 
@@ -107,23 +109,23 @@ pub fn cmd_send_media(
     let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp");
     let use_photo = photo_only || is_image;
 
-    // 1. 分片上传
+    // 1. Chunked upload
     //
-    // 以前整个文件塞进一个 saveFilePart（parts=1）。两个问题：
-    //   a) TL bytes 长度字段只有 24 位，> 16MB 会静默写坏包；
-    //   b) Telegram 惯例单分片 ≤ 512KB，大文件服务端不接受。
-    // 现在按 PART_SIZE 分片，用 saveFilePart（小文件）或 saveBigFilePart（大文件）。
-    // 2026-11-18 hook 客户端实测：真实上传一个 ~256KB 图片分了 8 片 → 分片 = 32KB
-    // （Telegram 老版惯例），不是 512KB。512KB 片服务端 boolTrue 假收但不落盘。
+    // The whole file used to go in one saveFilePart (parts=1). Two problems:
+    //   a) the TL bytes length field is 24 bits, so > 16MB silently corrupts the packet;
+    //   b) Telegram's convention is one part <= 512KB, and the server rejects larger parts.
+    // Parts are now PART_SIZE, via saveFilePart (small) or saveBigFilePart (large).
+    // 2026-11-18, hooked client: a real ~256KB photo upload used 8 parts, so part = 32KB
+    // (old Telegram convention), not 512KB. A 512KB part gets a fake boolTrue and is not stored.
     const PART_SIZE: usize = 32 * 1024;
     let total_parts = (file_bytes.len() + PART_SIZE - 1) / PART_SIZE;
     let total_parts = total_parts.max(1);
 
     if file_bytes.len() > 2000 * 1024 * 1024 {
-        return Err("文件超过 2GB，Potato 单文件上限不支持".to_string());
+        return Err("file exceeds 2GB, above Potato's single-file limit".to_string());
     }
 
-    // > 10MB 用 saveBigFilePart（TG 惯例），否则用 saveFilePart
+    // > 10MB uses saveBigFilePart (TG convention); otherwise saveFilePart.
     let use_big = file_bytes.len() > 10 * 1024 * 1024;
 
     for part in 0..total_parts {
@@ -142,22 +144,22 @@ pub fn cmd_send_media(
         );
         w_up.long(file_id);
         w_up.int(part as i32);
-        // 2026-11-18 反汇编客户端 0xbcde49：saveFilePart#B304A621 序列化为
-        //   ctor | file_id:long | file_part:int | bytes   （3 字段，无 total_parts）
-        // （加 total_parts 会回 400 INTERNAL，实测。）
+        // 2026-11-18 disassembly of client 0xbcde49: saveFilePart#B304A621 is
+        //   ctor | file_id:long | file_part:int | bytes   (3 fields, no total_parts)
+        // (adding total_parts returns 400 INTERNAL; confirmed).
         w_up.bytes(chunk);
         let payload = w_up.try_build()?;
         let up_raw = conn.invoke(&payload)?;
 
-        // ⚠️ 关键：以前这里只读 ctor 拿去打印，从不校验。
-        // 上传失败（boolFalse）会继续发 sendMedia，用一个不存在的 file_id 发出去，
-        // 而 CLI 还报「已发送」。现在每片都必须确认是 boolTrue。
+        // Important: this used to read the ctor only to print it, never to check it.
+        // A failed upload (boolFalse) still sent sendMedia with a file_id that does
+        // not exist, and the CLI reported it as sent. Every part must be boolTrue.
         let up_ctor = if up_raw.len() >= 4 {
             u32::from_le_bytes([up_raw[0], up_raw[1], up_raw[2], up_raw[3]])
         } else { 0 };
         if up_ctor != types::C_BOOL_TRUE {
             return Err(format!(
-                "上传第 {}/{} 片失败：服务端返回 0x{:08X}（期望 boolTrue 0x{:08X}）",
+                "upload part {}/{} failed: server returned 0x{:08X} (expected boolTrue 0x{:08X})",
                 part + 1,
                 total_parts,
                 up_ctor,
@@ -165,25 +167,26 @@ pub fn cmd_send_media(
             ));
         }
     }
-    let up_ctor = types::C_BOOL_TRUE; // 全部完成
+    let up_ctor = types::C_BOOL_TRUE; // all parts done
 
     // 2. messages.sendMedia
-    //    （sendMultiMedia#2095512F 虽是客户端所用，但服务端对 CLI 的包装回
-    //    400 "rpc more photo send already send"，任何会话都拒 —— 回退 sendMedia。）
+    //    (sendMultiMedia#2095512F is what the client uses, but the server rejects
+    //    the CLI wrapping with 400 "rpc more photo send already send" on every
+    //    chat, so this falls back to sendMedia.)
     let random_id = ((now.wrapping_add(1)) as i64) & 0x7FFFFFFFFFFFFFFF;
     let mut w_m = TLWriter::new();
     w_m.ctor(schema::find_ctor("messages.sendMedia").unwrap());
-    w_m.int(0);             // flags = 0（无 reply_to，无 reply_markup）
+    w_m.int(0);             // flags = 0 (no reply_to, no reply_markup)
     write_input_peer(&mut w_m, &spec, access_hash)?;
 
     if use_photo {
         // inputMediaUploadedPhoto#2F37E231
         w_m.ctor(0x2F37E231);
-        w_m.int(0);         // flags = 0（无 stickers、无 ttl）
+        w_m.int(0);         // flags = 0 (no stickers, no ttl)
         // inputFile#F52FF27F
         w_m.ctor(0xF52FF27F);
         w_m.long(file_id);
-        w_m.int(total_parts as i32);   // parts = 实际分片数（以前写死 1）
+        w_m.int(total_parts as i32);   // parts = actual part count (used to be hardcoded 1)
         w_m.string(&filename);
         w_m.string(&md5_str);
         w_m.string(caption);
@@ -194,7 +197,7 @@ pub fn cmd_send_media(
         // file
         w_m.ctor(0xF52FF27F);
         w_m.long(file_id);
-        w_m.int(total_parts as i32);   // parts = 实际分片数（以前写死 1）
+        w_m.int(total_parts as i32);   // parts = actual part count (used to be hardcoded 1)
         w_m.string(&filename);
         w_m.string(&md5_str);
         // mime_type
@@ -220,9 +223,10 @@ pub fn cmd_send_media(
         };
         w_m.string(mime);
         // attributes: Vector<DocumentAttribute>
-        // 2026-11-18 服务端对象对比实锤：客户端发的文档带 1 个
-        // documentAttributeFilename（真实文件名），CLI 以前发空向量 ——
-        // 服务端不落盘（下载 404，官方客户端也下不了）。必须带文件名。
+        // 2026-11-18, compared against server objects: the client sends one
+        // documentAttributeFilename (the real filename). The CLI used to send an
+        // empty vector, so the server did not store the file (download 404, and
+        // the official client could not download it either). The filename is required.
         w_m.ctor(types::C_VECTOR).int(1);
         w_m.ctor(0x15590068);       // documentAttributeFilename
         w_m.string(&filename);
@@ -231,15 +235,16 @@ pub fn cmd_send_media(
     }
 
     w_m.long(random_id);
-    // 关键：flags & 4 == 0 时末尾绝不写 reply_markup 零指针（会整包错位导致静默超时）
-    // caption 由 inputMedia 里的 string(caption) 携带，sendMedia 外层不再重复
+    // When flags & 4 == 0, never write a reply_markup null at the end (it shifts the whole packet and times out silently).
+    // The caption is the string(caption) inside inputMedia; sendMedia does not repeat it.
 
-    // 2026-11-18：先记基线 id（发送前）。旧判据「最近 30 条里有 [图片]/[文件]」
-    // 在任何有媒体的群里都会命中旧消息 → 必然假成功。
+    // 2026-11-18: record the baseline id before sending. The old check
+    // "the latest 30 contain [photo]/[file]" hits an old message in any chat
+    // that already has media, so it always reported a false success.
     let before_id = fetch_latest_real_id(conn, &spec, access_hash).unwrap_or(0);
 
     let raw = conn.invoke(&w_m.build())?;
-    // 临时诊断：打印 sendMedia 响应原始字节（updates 里的 document 才是真 id/ah）
+    // Temporary diagnostic: print raw sendMedia response bytes (the document inside updates is the real id/ah).
     if std::env::var("POTATO_DUMP_UPDATES").is_ok() {
         eprintln!("--- sendMedia raw ({} bytes) ---", raw.len());
         for cs in (0..raw.len().min(1200)).step_by(16) {
@@ -248,19 +253,19 @@ pub fn cmd_send_media(
             eprintln!("  {:04x}  {}", cs, hx);
         }
     }
-    let mut verdict = types::judge_response(&raw, "发送媒体")?;
+    let mut verdict = types::judge_response(&raw, "send media")?;
 
-    // 同 send：updates 里没有新消息 update 不代表失败。
-    // 实测群聊发图时 updates 可能不含 updateNewChannelMessage，
-    // 但消息确实落库（回读可见 [图片]）。所以这里回读确认。
-    let want_media = if use_photo { "[图片]" } else { "[文件]" };
-    if verdict.contains("需回读确认") {
+    // Same as send: updates with no new-message update is not a failure.
+    // In a group, a photo send's updates may omit updateNewChannelMessage
+    // even though the message was stored (a reread shows [photo]). Confirm by reread.
+    let want_media = if use_photo { "[photo]" } else { "[file]" };
+    if verdict.contains("needs read-back") {
         let new_real_id = find_new_media_id(conn, &spec, access_hash, before_id, want_media, 6);
         if new_real_id.is_some() {
-            verdict = "updates(已回读确认落库)".to_string();
+            verdict = "updates(read-back confirmed, stored)".to_string();
         } else {
             return Err(format!(
-                "发送媒体未确认：updates 无新消息 update；回读 6 次仍未发现 id>{} 的新媒体消息（期望 {}）",
+                "send media unconfirmed: updates had no new-message update; 6 rereads found no new media message with id>{} (expected {})",
                 before_id, want_media
             ));
         }
@@ -272,15 +277,15 @@ pub fn cmd_send_media(
                 kind, spec, real_id_json, filename, file_bytes.len(), md5_str, up_ctor, verdict
             );
         } else {
-            let rid = new_real_id.map(|v| format!("，real_id {}", v)).unwrap_or_default();
-            println!("上传完成: {} ({} 字节) md5={}  upload_ctor=0x{:08X}", filename, file_bytes.len(), md5_str, up_ctor);
-            println!("已作为 {} 发送至 {}（{}{}）", kind, spec, verdict, rid);
+            let rid = new_real_id.map(|v| format!(", real_id {}", v)).unwrap_or_default();
+            println!("upload complete: {} ({} bytes) md5={}  upload_ctor=0x{:08X}", filename, file_bytes.len(), md5_str, up_ctor);
+            println!("sent as {} to {} ({}{})", kind, spec, verdict, rid);
         }
         return Ok(());
     }
 
     let kind = if use_photo { "photo" } else { "document" };
-    // updates 已含新消息也要补回读：把 real_id 带给调用方，方便立刻 edit/delete
+    // Even when updates already contain the new message, reread so the caller gets real_id for an immediate edit/delete.
     let new_real_id = find_new_media_id(conn, &spec, access_hash, before_id, want_media, 3);
     if as_json {
         println!(
@@ -288,8 +293,8 @@ pub fn cmd_send_media(
             kind, spec, new_real_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into()), filename, file_bytes.len(), md5_str, up_ctor, verdict
         );
     } else {
-        println!("上传完成: {} ({} 字节) md5={}  upload_ctor=0x{:08X}", filename, file_bytes.len(), md5_str, up_ctor);
-        println!("已作为 {} 发送至 {}（{}）", kind, spec, verdict);
+        println!("upload complete: {} ({} bytes) md5={}  upload_ctor=0x{:08X}", filename, file_bytes.len(), md5_str, up_ctor);
+        println!("sent as {} to {} ({})", kind, spec, verdict);
     }
     Ok(())
 }

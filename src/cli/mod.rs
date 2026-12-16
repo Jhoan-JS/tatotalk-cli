@@ -65,7 +65,7 @@ fn parse_global_args(args: &[String], profile: &CliProfile) -> Option<GlobalOpts
             print_help(profile);
             return None;
         } else if args[cmd_start].starts_with("--") {
-            eprintln!("未知全局选项: {}", args[cmd_start]);
+            eprintln!("unknown global option: {}", args[cmd_start]);
             process::exit(1);
         } else {
             break;
@@ -100,7 +100,7 @@ fn parse_global_args(args: &[String], profile: &CliProfile) -> Option<GlobalOpts
         match commands::parse_tz(tz) {
             Ok(secs) => commands::TZ_OFFSET_SECS.store(secs, std::sync::atomic::Ordering::Relaxed),
             Err(e) => {
-                eprintln!("--tz 参数错误: {}", e);
+                eprintln!("invalid --tz value: {}", e);
                 process::exit(1);
             }
         }
@@ -155,7 +155,7 @@ pub fn run_with_profile(args: &[String], profile: CliProfile) {
         while i < sub_args.len() {
             if sub_args[i] == "--last" && i + 1 < sub_args.len() {
                 last = sub_args[i + 1].parse().unwrap_or_else(|_| {
-                    eprintln!("--last 必须是数字，收到 {}", sub_args[i + 1]);
+                    eprintln!("--last must be a number, got {}", sub_args[i + 1]);
                     process::exit(1);
                 });
                 i += 2;
@@ -163,12 +163,12 @@ pub fn run_with_profile(args: &[String], profile: CliProfile) {
                 since_ts = sub_args[i + 1].parse().ok();
                 i += 2;
             } else {
-                eprintln!("未知参数: {}（feed 只接受 --last/--since-ts）", sub_args[i]);
+                eprintln!("unknown argument: {} (feed accepts only --last/--since-ts)", sub_args[i]);
                 process::exit(1);
             }
         }
         if let Err(e) = commands::cmd_feed(last, since_ts, as_json) {
-            eprintln!("执行失败: {}", e);
+            eprintln!("command failed: {}", e);
             process::exit(1);
         }
         return;
@@ -184,17 +184,17 @@ pub fn run_with_profile(args: &[String], profile: CliProfile) {
                 i += 2;
             } else if sub_args[i] == "--last" && i + 1 < sub_args.len() {
                 last = sub_args[i + 1].parse().unwrap_or_else(|_| {
-                    eprintln!("--last 必须是数字，收到 {}", sub_args[i + 1]);
+                    eprintln!("--last must be a number, got {}", sub_args[i + 1]);
                     process::exit(1);
                 });
                 i += 2;
             } else {
-                eprintln!("未知参数: {}（events 只接受 --peer/--last）", sub_args[i]);
+                eprintln!("unknown argument: {} (events accepts only --peer/--last)", sub_args[i]);
                 process::exit(1);
             }
         }
         if let Err(e) = commands::cmd_events(peer.as_deref(), last, as_json) {
-            eprintln!("执行失败: {}", e);
+            eprintln!("command failed: {}", e);
             process::exit(1);
         }
         return;
@@ -206,7 +206,7 @@ pub fn run_with_profile(args: &[String], profile: CliProfile) {
             fastpath::handle_daemon_autostart(mode, &profile);
         }
         commands::daemon_phase_start();
-        commands::daemon_phase("main: 已武装 180s 看门，开始探测端点/连 DC");
+        commands::daemon_phase("main: armed 180s watchdog, probing endpoints and connecting to DC");
         commands::arm_daemon_watchdog();
     }
 
@@ -222,9 +222,9 @@ pub fn run_with_profile(args: &[String], profile: CliProfile) {
         Ok(c) => c,
         Err(e) => {
             if cmd == "daemon" {
-                commands::daemon_phase(&format!("main: 连接失败 {}", e));
+                commands::daemon_phase(&format!("main: connect failed {}", e));
             }
-            eprintln!("连接 DC 失败: {}", e);
+            eprintln!("failed to connect to DC: {}", e);
             process::exit(1);
         }
     };

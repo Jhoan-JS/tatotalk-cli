@@ -1,56 +1,56 @@
 #[allow(unused_imports)]
 use super::*;
 
-// ---- updates 容器里的「新消息」类 update ----
-// ---- updates 容器里的「新消息」类 update ----
-//   updateNewMessage        = 0x1F2B0AFD  ✓（原值正确）
-//   updateNewChannelMessage = **0x62BA04D9**（原写 0x9E84BC99，schema 里不存在）
-//   updateNewMessages(0x4E5D4E35) / updateNewChannelMessages —— schema 里都没有，删除
-//   0x62D6B459 是 **msgs_ack**，之前被当成「频道新消息」→ 假阳性
+// ---- "new message" updates inside an updates container ----
+// ---- "new message" updates inside an updates container ----
+//   updateNewMessage        = 0x1F2B0AFD  ✓ (original value was correct)
+//   updateNewChannelMessage = **0x62BA04D9** (was written 0x9E84BC99, which does not exist in the schema)
+//   updateNewMessages(0x4E5D4E35) / updateNewChannelMessages — neither exists in the schema; removed
+//   0x62D6B459 is **msgs_ack**; it was treated as a "channel new message" → false positive
 pub const C_UPDATE_NEW_MESSAGE: u32 = 0x1F2B0AFD;
 pub const C_UPDATE_NEW_CHANNEL_MESSAGE: u32 = 0x62BA04D9;
 
-// ---- 实时状态（对方正在输入 / 正在上传文件），2026-11-19 ----
+// ---- live status (peer is typing / uploading a file), 2026-11-19 ----
 pub const C_UPDATE_USER_TYPING: u32 = 0x5C486927; // {user_id:int, action:SendMessageAction}
 pub const C_UPDATE_CHAT_USER_TYPING: u32 = 0x9A65EA1F; // {chat_id:int, user_id:int, action}
 
-/// 一条实时活动事件（typing / upload_*）。
+/// One live activity event (typing / upload_*).
 #[derive(Debug, Clone)]
 pub struct Activity {
     pub kind: String,
     pub user_id: u32,
-    pub chat_id: u32, // 0 = 未知（私聊 typing 无 chat_id）
+    pub chat_id: u32, // 0 = unknown (private typing has no chat_id)
 }
 
-/// 草稿同步事件：对方在输入框里打的字（updateDraftMessage，Potato 服务端确实推）。
+/// Draft sync: text the peer typed in the composer (updateDraftMessage; the Potato server does push this).
 #[derive(Debug, Clone)]
 pub struct DraftInfo {
     pub peer_id: u32,
-    /// 会话类型：user / chat / channel（由 peer ctor 判定，用来区分 user_123 与 channel_123）
+    /// Peer type: user / chat / channel (from the peer ctor; distinguishes user_123 from channel_123)
     pub ptype: &'static str,
     pub text: String,
 }
 
-/// 把 peer 类型 + id 拼成与 msglog 文件名一致的 spec（channel_20000001 / user_10000001）。
+/// Join peer type + id into a spec matching the msglog filename (channel_20000001 / user_10000001).
 pub fn peer_spec(ptype: &str, id: u32) -> String {
     format!("{}_{}", ptype, id)
 }
 
 pub const C_UPDATE_DRAFT: u32 = 0xEE2BB969;
-const C_DRAFT_MESSAGE: u32 = 0xFD8E711F; // 有文本
-const C_DRAFT_EMPTY: u32 = 0xBA4BAEC5; // 清空
+const C_DRAFT_MESSAGE: u32 = 0xFD8E711F; // has text
+const C_DRAFT_EMPTY: u32 = 0xBA4BAEC5; // cleared
 
-/// 解析 updateDraftMessage → 对方正在输入的内容。
-/// 实测结构（群聊 channel）：
+/// Parse updateDraftMessage into the text the peer is typing.
+/// Observed layout (group channel):
 ///   updates#74AE4240 { Vector(1){ updateDraftMessage#EE2BB969 { peer{ctor,id}, draft{ctor,flags?,string}, date } }, ... }
-///   draft ctor 0xFD8E711F = 有文本（flags=0 时紧跟 TL string）；0xBA4BAEC5 = 已清空。
+///   draft ctor 0xFD8E711F = has text (a TL string follows when flags=0); 0xBA4BAEC5 = cleared.
 pub fn parse_draft(body: &[u8]) -> Option<DraftInfo> {
     let needle = C_UPDATE_DRAFT.to_le_bytes();
     let pos = body.windows(4).position(|w| w == needle)?;
     let mut p = pos + 4;
     let peer_ctor = rd_u32(body, p)?;
     let peer_id = rd_u32(body, p + 4)?;
-    // 会话类型：区分 user_123 与 channel_123（此前只存数字 id，无法区分私聊/群聊）
+    // Peer type: distinguish user_123 from channel_123 (only the numeric id was stored before, so private and group chats collided)
     let ptype = match peer_ctor {
         C_PEER_USER => "user",
         C_PEER_CHANNEL => "channel",
@@ -118,9 +118,9 @@ fn action_kind(c: u32) -> Option<&'static str> {
     }
 }
 
-/// 从服务端推送的 updates 包里提取 typing / 上传状态。
-/// 支持：updates 容器（取第一个 update）、updateShort、裸 updateUserTyping/updateChatUserTyping。
-/// 未知 update 类型无法安全跳过 → 混合容器里只解析第一个，宁可少报不误报。
+/// Extract typing / upload status from a server-pushed updates packet.
+/// Supports: an updates container (first update only), updateShort, and bare updateUserTyping / updateChatUserTyping.
+/// Unknown update types cannot be skipped safely, so a mixed container parses only the first update: under-report rather than mis-report.
 pub fn parse_activities(body: &[u8]) -> Vec<Activity> {
     let mut out = Vec::new();
     let ctor = match rd_u32(body, 0) {
@@ -151,7 +151,7 @@ pub fn parse_activities(body: &[u8]) -> Vec<Activity> {
             }
         }
         C_UPDATES => {
-            // {updates:Vector<Update>, users, chats, date, seq} —— 只解析第一个 update
+            // {updates:Vector<Update>, users, chats, date, seq} — parse only the first update
             if rd_u32(body, 4) == Some(C_VECTOR) {
                 if let Some(n) = rd_u32(body, 8) {
                     if n > 0 && body.len() > 12 {
@@ -169,10 +169,10 @@ pub fn is_message_update(c: u32) -> bool {
     matches!(c, C_UPDATE_NEW_MESSAGE | C_UPDATE_NEW_CHANNEL_MESSAGE)
 }
 
-/// 数一下 updates 容器里到底有几个「新消息」update。
+/// Count how many "new message" updates are inside an updates container.
 ///
-/// 结构：ctor | updates:Vector<Update> | users:Vector<User> | chats:Vector<Chat> | date | seq
-/// 这里只关心 updates 向量，跳过 users/chats（它们变长且不影响判定）。
+/// Layout: ctor | updates:Vector<Update> | users:Vector<User> | chats:Vector<Chat> | date | seq
+/// Only the updates vector matters; skip users/chats (variable-length, and they do not affect the check).
 pub fn count_message_updates(raw: &[u8]) -> usize {
     if raw.len() < 12 {
         return 0;
@@ -185,15 +185,16 @@ pub fn count_message_updates(raw: &[u8]) -> usize {
     if n <= 0 {
         return 0;
     }
-    // 统计 updates 区间内出现的消息类构造器。
-    // updates 区段起点 = 12，用户的向量紧随其后；为了稳妥，
-    // 只扫到「第一个 users/chats 向量之前」，但那个位置依赖逐条跳过，
-    // 这里放宽为「扫整个包，但只认那些紧跟 Vector 之后的头几个」。
-    // 简化判据：整包内消息类 ctor 出现次数 > 0 即认为有落库。
-    // 2026-11-18 修：原实现「整包按 4 字节步进扫 ctor」，会被 msgs_ack(0x62D6B459)
-    // 之类误报，也会被正文里凑巧出现的字节骗到。
-    // 现在要求：ctor 命中后，紧跟的必须是 message#81FF9C4A（updateNewMessage /
-    // updateNewChannelMessage 的第一个字段都是 message:Message）。
+    // Count message-class constructors in the updates region.
+    // The updates region starts at offset 12, and the users vector follows it. To be safe,
+    // scan only up to the first users/chats vector, but that offset depends on skipping
+    // each update. Relaxed here to: scan the whole packet, but only accept the first few
+    // hits that sit immediately after the Vector.
+    // Simplified rule: a message-class ctor appearing anywhere in the packet means it was stored.
+    // 2026-11-18 fix: stepping through the whole packet 4 bytes at a time was fooled by
+    // msgs_ack (0x62D6B459) and by bytes that happened to appear in the body.
+    // A hit now counts only when the next ctor is message#81FF9C4A (the first field of
+    // both updateNewMessage and updateNewChannelMessage is message:Message).
     let mut cnt = 0usize;
     let mut pos = 0usize;
     while pos + 8 <= raw.len() {

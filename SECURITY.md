@@ -10,7 +10,7 @@ The data directory (`$TATOTALK_HOME`, defaulting to `%APPDATA%\tatotalk-cli` on 
 
 ## Safe Usage Practices
 
-- Always run `python scripts/extract-authkey.py` without `--save` first (`--dry-run` is the default); never redirect raw key bytes to logs.
+- Always run `python scripts/extract-authkey.py` without `--save` first (`--dry-run` is the default); never redirect raw key bytes to logs. `--save-all` writes one file per candidate named `authkey-<key_id>.bin`; treat those files like `authkey.bin`.
 - Keep strict owner-only filesystem permissions on `$TATOTALK_HOME` (`extract-authkey.py --save` applies owner-only ACLs via `icacls` on Windows; on Linux/macOS run `chmod 700` on `$TATOTALK_HOME` and `chmod 600` on `authkey.bin`).
 - Optionally set `TATOTALK_EXPECT_KEY_ID` to ensure the CLI refuses to run with an unintended `authkey.bin`.
 

@@ -6,16 +6,17 @@ use crate::types;
 use super::*;
 
 // ---------------------------------------------------------------------------
-// 消息本地日志（防撤回/编辑对照的存储基础）
+// Local message log (storage for anti-revoke / edit comparison)
 // ---------------------------------------------------------------------------
-// 原理边界：服务器撤回就是真删，编辑历史服务器不留 —— 唯一来源是本地缓存。
-// 日志 = <data_dir>/msglog/<peer>.jsonl，每行一条消息（只增不删）。
+// Boundary: a server revoke is a real delete, and the server keeps no edit
+// history. The only source is the local cache.
+// Log = <data_dir>/msglog/<peer>.jsonl, one message per line (append-only).
 
 pub fn msglog_dir() -> Option<std::path::PathBuf> {
     crate::config::data_dir().map(|p| p.join("msglog"))
 }
 
-/// msglog 单文件轮转阈值（32MB）与保留代数（每会话 3 个归档）。
+/// Per-file msglog rotation threshold (32MB) and generations kept (3 archives per chat).
 pub(super) const MSGLOG_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MSGLOG_KEEP_ARCHIVES: usize = 3;
 
@@ -23,8 +24,8 @@ pub(super) fn msglog_should_rotate(len: u64) -> bool {
     len > MSGLOG_MAX_BYTES
 }
 
-/// 把超限 msglog 改名到 msglog/archive/<peer>.<毫秒>.jsonl，只保留最近 3 个。
-/// 改名失败（其他进程正在读 / 共享冲突）直接放弃，下轮再试——绝不删原文件。
+/// Rename an oversized msglog to msglog/archive/<peer>.<millis>.jsonl and keep the latest 3.
+/// If rename fails (another process is reading it, or a sharing conflict), skip and retry next round. Never delete the original.
 pub(super) fn rotate_msglog(dir: &std::path::Path, path: &std::path::Path) {
     let archive = dir.join("archive");
     if fs::create_dir_all(&archive).is_err() {
@@ -64,9 +65,9 @@ pub(super) fn rotate_msglog(dir: &std::path::Path, path: &std::path::Path) {
     }
 }
 
-/// 把一条消息追加进指定目录下的会话日志（JSONL）。
+/// Append one message to the chat log (JSONL) in the given directory.
 pub fn log_message_to(dir: &std::path::Path, peer_spec: &str, m: &types::MessageItem) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|e| format!("创建日志目录失败: {}", e))?;
+    fs::create_dir_all(dir).map_err(|e| format!("failed to create log directory: {}", e))?;
     let path = dir.join(format!("{}.jsonl", peer_spec));
     let line = format!(
         "{{\"real_id\":{},\"date\":{},\"from_id\":{},\"fwd_from\":{},\"reply_to\":{},\"text\":\"{}\",\"media\":\"{}\"}}\n",
@@ -88,18 +89,18 @@ pub fn log_message_to(dir: &std::path::Path, peer_spec: &str, m: &types::Message
         .create(true)
         .append(true)
         .open(&path)
-        .map_err(|e| format!("打开日志 {} 失败: {}", path.display(), e))?;
-    f.write_all(line.as_bytes()).map_err(|e| format!("写日志失败: {}", e))?;
+        .map_err(|e| format!("failed to open log {}: {}", path.display(), e))?;
+    f.write_all(line.as_bytes()).map_err(|e| format!("failed to write log: {}", e))?;
     Ok(())
 }
 
-/// 便捷版：写进默认日志目录。
+/// Convenience wrapper: write into the default log directory.
 pub fn log_message(peer_spec: &str, m: &types::MessageItem) -> Result<(), String> {
-    let dir = msglog_dir().ok_or_else(|| "无法定位数据目录（请设置 TATOTALK_HOME）".to_string())?;
+    let dir = msglog_dir().ok_or_else(|| "cannot locate data directory (set TATOTALK_HOME)".to_string())?;
     log_message_to(&dir, peer_spec, m)
 }
 
-/// 本地日志条目（一个 real_id 可能有多行 = 多个版本，versions 即版本数）。
+/// Local log entry (one real_id may span multiple lines = versions; `versions` is the count).
 #[derive(Debug, Clone)]
 pub struct LogEntry {
     pub real_id: u32,
@@ -109,7 +110,7 @@ pub struct LogEntry {
     pub versions: usize,
 }
 
-/// 从一行 JSONL 里按**固定字段顺序**取字符串字段值（含转义还原）。
+/// Read a string field from one JSONL line in fixed field order (with unescape).
 fn json_line_str<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let pat = format!("\"{}\":\"", key);
     let start = line.find(&pat)? + pat.len();
@@ -137,8 +138,8 @@ fn json_line_num(line: &str, key: &str) -> Option<u32> {
     rest[..end].parse().ok()
 }
 
-/// 反转义 json_escape 产出的最常见转义序列（换行、回车、制表符、引号、反斜杠）。
-/// 用字节值 cast 成 char，源码里不写反斜杠转义（此前两次被转义坑坏文件）。
+/// Unescape the common sequences produced by json_escape (newline, CR, tab, quote, backslash).
+/// Cast byte values to char so the source contains no backslash escapes (those corrupted the file twice).
 pub(super) fn json_unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -148,9 +149,9 @@ pub(super) fn json_unescape(s: &str) -> String {
             continue;
         }
         match chars.next() {
-            Some('n') => out.push(0x0a as char), // 换行
-            Some('r') => out.push(0x0d as char), // 回车
-            Some('t') => out.push(0x09 as char), // 制表
+            Some('n') => out.push(0x0a as char), // newline
+            Some('r') => out.push(0x0d as char), // carriage return
+            Some('t') => out.push(0x09 as char), // tab
             Some('"') => out.push('"'),
             Some(other) if other == 0x5c as char => out.push(0x5c as char),
             Some(other) => {
@@ -163,9 +164,9 @@ pub(super) fn json_unescape(s: &str) -> String {
     out
 }
 
-/// 读某会话的本地日志，按 real_id 聚合（后者覆盖前者，versions 计版本数）。
+/// Read a chat's local log, aggregated by real_id (later lines win; `versions` counts them).
 pub fn read_peer_log(spec: &str) -> Result<std::collections::HashMap<u32, LogEntry>, String> {
-    let dir = msglog_dir().ok_or_else(|| "无法定位数据目录（请设置 TATOTALK_HOME）".to_string())?;
+    let dir = msglog_dir().ok_or_else(|| "cannot locate data directory (set TATOTALK_HOME)".to_string())?;
     read_peer_log_from(&dir, spec)
 }
 
@@ -177,7 +178,7 @@ pub fn read_peer_log_from(
     let mut out: std::collections::HashMap<u32, LogEntry> = std::collections::HashMap::new();
     let content = match fs::read_to_string(&path) {
         Ok(c) => c,
-        Err(_) => return Ok(out), // 没有日志 = 空表，不算错
+        Err(_) => return Ok(out), // no log = empty map, not an error
     };
     for line in content.lines() {
         if line.trim().is_empty() {
@@ -195,7 +196,7 @@ pub fn read_peer_log_from(
             text: json_unescape(&text),
             versions: 0,
         });
-        // 后面的行是更新的版本
+        // later lines are newer versions
         entry.text = json_unescape(&text);
         entry.date = json_line_num(line, "date").unwrap_or(entry.date);
         entry.versions += 1;

@@ -1,8 +1,8 @@
-// 纯标准库实现：AES-128、AES-CTR、AES-IGE、SHA-256、SHA-1
-// 零外部依赖，保证单文件编译
+// Pure standard-library implementation: AES-128, AES-CTR, AES-IGE, SHA-256, SHA-1
+// Zero external dependencies, so this file compiles on its own
 
 // ---------------------------------------------------------------------------
-// HMAC-SHA256（RFC 2104）—— webhook 签名用
+// HMAC-SHA256 (RFC 2104) — used for webhook signatures
 // ---------------------------------------------------------------------------
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     const BLOCK: usize = 64;
@@ -114,7 +114,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 // ---------------------------------------------------------------------------
-// MD5 (RFC 1321, 用于 inputFile 的 md5_checksum)
+// MD5 (RFC 1321, used for inputFile md5_checksum)
 // ---------------------------------------------------------------------------
 pub fn md5(data: &[u8]) -> [u8; 16] {
     const S: [u32; 64] = [
@@ -441,7 +441,7 @@ fn add_round_key(s: &mut [u8; 16], rk: &[u32]) {
 }
 
 // ---------------------------------------------------------------------------
-// AES-256 (用于 Obfuscated2)
+// AES-256 (used for Obfuscated2)
 // ---------------------------------------------------------------------------
 pub struct Aes256 {
     rk: [u32; 60],
@@ -555,7 +555,7 @@ impl Aes256Ctr {
 }
 
 // ---------------------------------------------------------------------------
-// AES-256-IGE (用于 MTProto 2.0 报文加密/解密)
+// AES-256-IGE (used to encrypt/decrypt MTProto 2.0 messages)
 // ---------------------------------------------------------------------------
 pub fn aes_ige_encrypt(pt: &[u8], key: &[u8; 32], iv: &[u8; 32]) -> Vec<u8> {
     assert_eq!(pt.len() % 16, 0);

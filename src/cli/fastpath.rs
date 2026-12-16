@@ -62,9 +62,9 @@ pub(super) fn try_fastpath_via_daemon_rpc(opts: &GlobalOpts) -> bool {
                                 verdict
                             );
                         } else {
-                            let rt = reply_to.map(|v| format!("（回复 #{}）", v)).unwrap_or_default();
-                            let rid_disp = rid.map(|v| format!("，real_id {}", v)).unwrap_or_default();
-                            println!("消息已发送至 {}{}（{}{}，via daemon-rpc）", target, rt, verdict, rid_disp);
+                            let rt = reply_to.map(|v| format!(" (reply #{})", v)).unwrap_or_default();
+                            let rid_disp = rid.map(|v| format!(", real_id {}", v)).unwrap_or_default();
+                            println!("message sent to {}{} ({}{}, via daemon-rpc)", target, rt, verdict, rid_disp);
                         }
                         return true;
                     }
@@ -112,7 +112,7 @@ pub(super) fn try_fastpath_via_daemon_rpc(opts: &GlobalOpts) -> bool {
                                 target, id, verdict
                             );
                         } else {
-                            println!("消息 {} 已修改（{}，via daemon-rpc）。", id, verdict);
+                            println!("message {} edited ({}, via daemon-rpc).", id, verdict);
                         }
                         return true;
                     }
@@ -194,19 +194,19 @@ pub(super) fn handle_daemon_autostart(autostart: i8, profile: &CliProfile) -> ! 
                 .args(["delete", run_key, "/v", reg_name, "/f"])
                 .output()
                 .unwrap_or_else(|e| {
-                    eprintln!("reg 执行失败: {}", e);
+                    eprintln!("reg command failed: {}", e);
                     process::exit(1);
                 });
             let ok = out.status.success() || String::from_utf8_lossy(&out.stdout).contains("unable to find");
             if ok {
-                println!("已卸载开机自启（HKCU Run\\{}）", reg_name);
+                println!("removed logon autostart (HKCU Run\\{})", reg_name);
                 process::exit(0);
             }
-            eprintln!("卸载失败: {}", String::from_utf8_lossy(&out.stderr).trim());
+            eprintln!("failed to remove autostart: {}", String::from_utf8_lossy(&out.stderr).trim());
             process::exit(1);
         }
         let exe = std::env::current_exe().unwrap_or_else(|e| {
-            eprintln!("拿不到自身路径: {}", e);
+            eprintln!("failed to resolve own executable path: {}", e);
             process::exit(1);
         });
         let val = format!(
@@ -217,20 +217,20 @@ pub(super) fn handle_daemon_autostart(autostart: i8, profile: &CliProfile) -> ! 
             .args(["add", run_key, "/v", reg_name, "/t", "REG_SZ", "/d", &val, "/f"])
             .output()
             .unwrap_or_else(|e| {
-                eprintln!("reg 执行失败: {}", e);
+                eprintln!("reg command failed: {}", e);
                 process::exit(1);
             });
         if !out.status.success() {
-            eprintln!("写入自启失败: {}", String::from_utf8_lossy(&out.stderr).trim());
+            eprintln!("failed to write autostart: {}", String::from_utf8_lossy(&out.stderr).trim());
             process::exit(1);
         }
-        println!("已写入开机自启（HKCU Run\\{}，登录后台隐藏启动 daemon）", reg_name);
+        println!("installed logon autostart (HKCU Run\\{}; starts daemon hidden at login)", reg_name);
         process::exit(0);
     }
     #[cfg(not(windows))]
     {
         let _ = (autostart, profile);
-        eprintln!("--autostart 仅支持 Windows HKCU Run；Linux/macOS 请使用 systemd --user 或 launchd 运行 `{} daemon`。", profile.bin_name);
+        eprintln!("--autostart supports only Windows HKCU Run; on Linux/macOS use systemd --user or launchd to run `{} daemon`.", profile.bin_name);
         process::exit(1);
     }
 }

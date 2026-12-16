@@ -1,8 +1,8 @@
-// TL (Type Language) 序列化与反序列化原语
+// TL (Type Language) serialization and deserialization primitives
 
 pub struct TLWriter {
     pub buf: Vec<u8>,
-    /// 一旦写入超长的 bytes，这里记下原因；`build()` 会拒绝返回损坏的包。
+    /// Records why, once an oversized bytes value is written; `build()` refuses to return a corrupt packet.
     pub overflowed: Option<String>,
 }
 
@@ -40,19 +40,19 @@ impl TLWriter {
         self.bytes(s.as_bytes())
     }
 
-    /// TL 的 bytes/string 长度前缀最多 3 字节（0xFE + 24 位），
-    /// 上限 0xFFFFFF = 16,777,215 字节。
-    /// **超过这个长度必须拒绝**，否则高位被丢弃、长度字段写错、
-    /// 整个 TL 包从该处开始错位（不是报错，是静默写坏）。
+    /// A TL bytes/string length prefix is at most 3 bytes (0xFE + 24 bits),
+    /// so the limit is 0xFFFFFF = 16,777,215 bytes.
+    /// **Lengths above this must be rejected.** Otherwise the high bits are dropped, the length field is wrong,
+    /// and the whole TL packet is misaligned from that point (it does not error; it is silently written corrupt).
     pub const MAX_BYTES_LEN: usize = 0xFF_FF_FF;
 
-    /// 写入 TL bytes/string。
-    /// 返回 Result —— 超长时返回错误，调用方必须处理。
+    /// Write a TL bytes/string.
+    /// Returns Result — an oversized value is an error the caller must handle.
     pub fn bytes_checked(&mut self, b: &[u8]) -> Result<&mut Self, String> {
         let n = b.len();
         if n > Self::MAX_BYTES_LEN {
             return Err(format!(
-                "TL bytes 长度 {} 超过上限 {}（24 位长度字段），拒绝写入以免整包错位",
+                "TL bytes length {} exceeds limit {} (24-bit length field); refusing to write so the packet is not misaligned",
                 n,
                 Self::MAX_BYTES_LEN
             ));
@@ -72,15 +72,15 @@ impl TLWriter {
         Ok(self)
     }
 
-    /// 向后兼容的写入：超长时 panic 前先截断保护不了，所以这里改为
-    /// 「超长直接用 checked 的错误语义」—— 但我们不能在 &mut Self 链式调用里返回 Err。
-    /// 折中：超长时写一个空 bytes 并标记 overflow，由 finalize 检查。
+    /// Backward-compatible write: truncating before a panic does not protect an oversized value, so this
+    /// uses the checked error semantics for oversized input — but a `&mut Self` chain cannot return Err.
+    /// Compromise: on overflow, write empty bytes and mark overflow for finalize to check.
     pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
         let n = b.len();
         if n > Self::MAX_BYTES_LEN {
-            // 记录溢出，finalize 会拒绝 build
+            // Record the overflow; finalize will refuse to build
             self.overflowed = Some(format!(
-                "TL bytes 长度 {} 超过 24 位上限 {}",
+                "TL bytes length {} exceeds the 24-bit limit {}",
                 n,
                 Self::MAX_BYTES_LEN
             ));
@@ -101,16 +101,16 @@ impl TLWriter {
         self
     }
 
-    /// 取出序列化结果。若中途写过超长 bytes，这里 panic 是**故意的**——
-    /// 但更好的是提供 try_build 让调用方失败。
+    /// Take the serialized result. If an oversized bytes value was written, the panic here is **intentional** —
+    /// try_build is the better path when the caller should fail instead.
     pub fn build(self) -> Vec<u8> {
         if let Some(reason) = self.overflowed {
-            panic!("TL 包已损坏，拒绝构建: {}", reason);
+            panic!("TL packet is corrupt, refusing to build: {}", reason);
         }
         self.buf
     }
 
-    /// 安全版本：损坏时返回 Err 而不是 panic。
+    /// Safe variant: returns Err when corrupt instead of panicking.
     pub fn try_build(self) -> Result<Vec<u8>, String> {
         if let Some(reason) = self.overflowed {
             return Err(reason);
@@ -118,7 +118,7 @@ impl TLWriter {
         Ok(self.buf)
     }
 
-    /// 是否有写入过的超长字段
+    /// Whether an oversized field was written
     pub fn is_overflowed(&self) -> bool {
         self.overflowed.is_some()
     }
@@ -188,7 +188,7 @@ impl<'a> TLReader<'a> {
         if self.remaining() < n { return Err("EOF reading bytes payload"); }
         let res = self.data[self.pos..self.pos+n].to_vec();
         self.pos += n;
-        // 4 字节绝对对齐
+        // Absolute 4-byte alignment
         self.pos = (self.pos + 3) & !3;
         Ok(res)
     }

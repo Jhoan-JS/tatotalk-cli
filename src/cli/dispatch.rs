@@ -20,7 +20,7 @@ pub(super) fn dispatch_command(
         "status" => commands::cmd_status(&mut conn, as_json),
         "resolve" => {
             if sub_args.is_empty() {
-                eprintln!("错误: resolve 需要指定名称，例如: {} resolve \"Demo Group\"", bin);
+                eprintln!("error: resolve requires a name, for example: {} resolve \"Demo Group\"", bin);
                 process::exit(1);
             }
             commands::cmd_resolve(&mut conn, &sub_args[0], as_json)
@@ -52,14 +52,14 @@ pub(super) fn dispatch_command(
                     chat = Some(sub_args[i + 1].clone());
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（{} 支持 --from/--since-last/--since-ts/--days/--per-chat/--chats/--chat）", sub_args[i], cmd);
+                    eprintln!("unknown argument: {} ({} accepts --from/--since-last/--since-ts/--days/--per-chat/--chats/--chat)", sub_args[i], cmd);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if !(1..=200).contains(&per_chat) {
-                eprintln!("--per-chat 范围 1..=200，收到 {}", per_chat);
+                eprintln!("--per-chat must be in 1..=200, got {}", per_chat);
                 process::exit(1);
             }
             commands::cmd_digest(&mut conn, from_id, days, per_chat, max_chats, chat.as_deref(), proxy, since_last, since_ts, as_json)
@@ -84,13 +84,13 @@ pub(super) fn dispatch_command(
                     i += 2;
                 } else if sub_args[i] == "--since" && i + 1 < sub_args.len() {
                     since = Some(commands::parse_datetime(&sub_args[i + 1]).unwrap_or_else(|e| {
-                        eprintln!("--since 参数错误: {}", e);
+                        eprintln!("invalid --since value: {}", e);
                         process::exit(1);
                     }));
                     i += 2;
                 } else if sub_args[i] == "--until" && i + 1 < sub_args.len() {
                     until = Some(commands::parse_datetime(&sub_args[i + 1]).unwrap_or_else(|e| {
-                        eprintln!("--until 参数错误: {}", e);
+                        eprintln!("invalid --until value: {}", e);
                         process::exit(1);
                     }));
                     i += 2;
@@ -100,14 +100,14 @@ pub(super) fn dispatch_command(
                     since = if d <= 0 { None } else { Some((now - d * 86400) as u32) };
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（用 --help 看本命令支持的参数）", sub_args[i]);
+                    eprintln!("unknown argument: {} (see --help for supported arguments)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if !(1..=1000).contains(&limit) {
-                eprintln!("--limit 必须在 1..=1000，收到 {}", limit);
+                eprintln!("--limit must be in 1..=1000, got {}", limit);
                 process::exit(1);
             }
             commands::cmd_history(&mut conn, &peer, limit, offset_id, from_id, since, until, as_json)
@@ -123,14 +123,14 @@ pub(super) fn dispatch_command(
                     id = sub_args[i + 1].parse().unwrap_or(0);
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（get 支持 --peer/--id）", sub_args[i]);
+                    eprintln!("unknown argument: {} (get accepts --peer/--id)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if peer.is_empty() || id == 0 {
-                eprintln!("用法: {} get --peer <名称/ID> --id <real_id>", bin);
+                eprintln!("usage: {} get --peer <name/ID> --id <real_id>", bin);
                 process::exit(1);
             }
             commands::cmd_get(&mut conn, &peer, id, as_json)
@@ -154,13 +154,13 @@ pub(super) fn dispatch_command(
                     i += 2;
                 } else if sub_args[i] == "--since" && i + 1 < sub_args.len() {
                     since = Some(commands::parse_datetime(&sub_args[i + 1]).unwrap_or_else(|e| {
-                        eprintln!("--since 参数错误: {}", e);
+                        eprintln!("invalid --since value: {}", e);
                         process::exit(1);
                     }));
                     i += 2;
                 } else if sub_args[i] == "--until" && i + 1 < sub_args.len() {
                     until = Some(commands::parse_datetime(&sub_args[i + 1]).unwrap_or_else(|e| {
-                        eprintln!("--until 参数错误: {}", e);
+                        eprintln!("invalid --until value: {}", e);
                         process::exit(1);
                     }));
                     i += 2;
@@ -173,22 +173,22 @@ pub(super) fn dispatch_command(
                     from_id = sub_args[i + 1].parse::<u32>().ok();
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（export 支持 --peer/--out/--format/--max/--days/--since/--until/--from）", sub_args[i]);
+                    eprintln!("unknown argument: {} (export accepts --peer/--out/--format/--max/--days/--since/--until/--from)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if peer.is_empty() || out.is_empty() {
-                eprintln!("用法: {} export --peer <名称/ID> --out <文件> [--format txt|md|json|jsonl] [--max N]", bin);
+                eprintln!("usage: {} export --peer <name/ID> --out <file> [--format txt|md|json|jsonl] [--max N]", bin);
                 process::exit(1);
             }
             if !matches!(fmt.as_str(), "txt" | "md" | "json" | "jsonl") {
-                eprintln!("--format 只支持 txt / md / json / jsonl，收到 {}", fmt);
+                eprintln!("--format accepts only txt / md / json / jsonl, got {}", fmt);
                 process::exit(1);
             }
             if !(1..=100000).contains(&max) {
-                eprintln!("--max 必须在 1..=100000，收到 {}", max);
+                eprintln!("--max must be in 1..=100000, got {}", max);
                 process::exit(1);
             }
             commands::cmd_export(&mut conn, &peer, &out, &fmt, max, since, until, from_id, as_json)
@@ -211,14 +211,14 @@ pub(super) fn dispatch_command(
                     to = sub_args[i + 1].clone();
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（forward 支持 --peer/--id/--to）", sub_args[i]);
+                    eprintln!("unknown argument: {} (forward accepts --peer/--id/--to)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if peer.is_empty() || ids.is_empty() || to.is_empty() {
-                eprintln!("用法: {} forward --peer <源会话> --id <real_id>[,<id2>...] --to <目标会话>", bin);
+                eprintln!("usage: {} forward --peer <source chat> --id <real_id>[,<id2>...] --to <target chat>", bin);
                 process::exit(1);
             }
             commands::cmd_forward(&mut conn, &peer, &ids, &to, as_json)
@@ -235,7 +235,7 @@ pub(super) fn dispatch_command(
                 }
             }
             if peer.is_empty() {
-                eprintln!("用法: {} chatinfo --peer <名称/ID>", bin);
+                eprintln!("usage: {} chatinfo --peer <name/ID>", bin);
                 process::exit(1);
             }
             commands::cmd_chatinfo(&mut conn, &peer, as_json)
@@ -262,7 +262,7 @@ pub(super) fn dispatch_command(
                     reply_to = sub_args[i + 1].parse().ok();
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（send 支持 --peer/--text/--text-file/--stdin/--reply-to）", sub_args[i]);
+                    eprintln!("unknown argument: {} (send accepts --peer/--text/--text-file/--stdin/--reply-to)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
@@ -272,18 +272,18 @@ pub(super) fn dispatch_command(
                 use std::io::Read;
                 let mut buf = String::new();
                 std::io::stdin().read_to_string(&mut buf).unwrap_or_else(|e| {
-                    eprintln!("读取 stdin 失败: {}", e);
+                    eprintln!("failed to read stdin: {}", e);
                     process::exit(1);
                 });
                 text = buf;
             } else if !text_file.is_empty() {
                 text = std::fs::read_to_string(&text_file).unwrap_or_else(|e| {
-                    eprintln!("读取文件 '{}' 失败: {}", text_file, e);
+                    eprintln!("failed to read file '{}': {}", text_file, e);
                     process::exit(1);
                 });
             }
             if peer.is_empty() || text.trim().is_empty() {
-                eprintln!("用法: {} send --peer <名称/ID> --text <内容> [--reply-to <real_id>] | --text-file <路径> | --stdin", bin);
+                eprintln!("usage: {} send --peer <name/ID> --text <text> [--reply-to <real_id>] | --text-file <path> | --stdin", bin);
                 process::exit(1);
             }
             commands::cmd_send(&mut conn, &peer, &text, reply_to, as_json)
@@ -309,7 +309,7 @@ pub(super) fn dispatch_command(
                     use_stdin = true;
                     i += 1;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（edit 支持 --peer/--id/--text/--text-file/--stdin）", sub_args[i]);
+                    eprintln!("unknown argument: {} (edit accepts --peer/--id/--text/--text-file/--stdin)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
@@ -319,18 +319,18 @@ pub(super) fn dispatch_command(
                 use std::io::Read;
                 let mut buf = String::new();
                 std::io::stdin().read_to_string(&mut buf).unwrap_or_else(|e| {
-                    eprintln!("读取 stdin 失败: {}", e);
+                    eprintln!("failed to read stdin: {}", e);
                     process::exit(1);
                 });
                 text = buf;
             } else if !text_file.is_empty() {
                 text = std::fs::read_to_string(&text_file).unwrap_or_else(|e| {
-                    eprintln!("读取文件 '{}' 失败: {}", text_file, e);
+                    eprintln!("failed to read file '{}': {}", text_file, e);
                     process::exit(1);
                 });
             }
             if peer.is_empty() || id == 0 || text.trim().is_empty() {
-                eprintln!("用法: {} edit --peer <名称/ID> --id <ID> (--text <新内容> | --text-file <路径> | --stdin)", bin);
+                eprintln!("usage: {} edit --peer <name/ID> --id <ID> (--text <new text> | --text-file <path> | --stdin)", bin);
                 process::exit(1);
             }
             commands::cmd_edit(&mut conn, &peer, id, &text, as_json)
@@ -346,14 +346,14 @@ pub(super) fn dispatch_command(
                     file = sub_args[i + 1].clone();
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（set-photo 支持 --peer/--file）", sub_args[i]);
+                    eprintln!("unknown argument: {} (set-photo accepts --peer/--file)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if peer.is_empty() || file.is_empty() {
-                eprintln!("用法: {} set-photo --peer <频道名/channel_ID> --file <图片路径>", bin);
+                eprintln!("usage: {} set-photo --peer <channel name/channel_ID> --file <image path>", bin);
                 process::exit(1);
             }
             commands::cmd_set_photo(&mut conn, &peer, &file, as_json)
@@ -375,14 +375,14 @@ pub(super) fn dispatch_command(
                     silent = true;
                     i += 1;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（pin 支持 --peer/--id/--unpin/--silent）", sub_args[i]);
+                    eprintln!("unknown argument: {} (pin accepts --peer/--id/--unpin/--silent)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if peer.is_empty() || (!unpin && id <= 0) {
-                eprintln!("用法: {} pin --peer <群名/channel_ID> --id <real_id> [--unpin] [--silent]", bin);
+                eprintln!("usage: {} pin --peer <group name/channel_ID> --id <real_id> [--unpin] [--silent]", bin);
                 process::exit(1);
             }
             commands::cmd_pin(&mut conn, &peer, id, unpin, silent, as_json)
@@ -402,14 +402,14 @@ pub(super) fn dispatch_command(
                     }
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（delete 支持 --peer/--id）", sub_args[i]);
+                    eprintln!("unknown argument: {} (delete accepts --peer/--id)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if peer.is_empty() || ids.is_empty() {
-                eprintln!("用法: {} delete --peer <名称/ID> --id <ID>[,<ID2>...]", bin);
+                eprintln!("usage: {} delete --peer <name/ID> --id <ID>[,<ID2>...]", bin);
                 process::exit(1);
             }
             commands::cmd_delete(&mut conn, &peer, &ids, as_json)
@@ -429,14 +429,14 @@ pub(super) fn dispatch_command(
                     caption = sub_args[i + 1].clone();
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（{} 支持 --peer/--file/--caption）", sub_args[i], cmd);
+                    eprintln!("unknown argument: {} ({} accepts --peer/--file/--caption)", sub_args[i], cmd);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if peer.is_empty() || file.is_empty() {
-                eprintln!("用法: {} {} --peer <名称/ID> --file <路径> [--caption <文本>]", bin, cmd);
+                eprintln!("usage: {} {} --peer <name/ID> --file <path> [--caption <text>]", bin, cmd);
                 process::exit(1);
             }
             commands::cmd_send_media(&mut conn, &peer, &file, &caption, as_photo_only, as_json)
@@ -461,18 +461,18 @@ pub(super) fn dispatch_command(
                     from_id = Some(sub_args[i + 1].clone());
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（search 支持 --query/--peer/--from/--limit/--offset-id）", sub_args[i]);
+                    eprintln!("unknown argument: {} (search accepts --query/--peer/--from/--limit/--offset-id)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if query.is_empty() {
-                eprintln!("用法: {} search --query <关键字> [--peer <名称/ID>] [--from <名称/ID>] [--limit N] [--offset-id N]", bin);
+                eprintln!("usage: {} search --query <keyword> [--peer <name/ID>] [--from <name/ID>] [--limit N] [--offset-id N]", bin);
                 process::exit(1);
             }
             if !(1..=1000).contains(&limit) {
-                eprintln!("--limit 必须在 1..=1000，收到 {}", limit);
+                eprintln!("--limit must be in 1..=1000, got {}", limit);
                 process::exit(1);
             }
             commands::cmd_search(&mut conn, peer.as_deref(), &query, limit, from_id.as_deref(), offset_id, as_json)
@@ -505,7 +505,7 @@ pub(super) fn dispatch_command(
         }
         "save" => {
             if sub_args.len() < 2 {
-                eprintln!("用法: {} save --peer <会话> [--id N ...] [--limit 20] [--since 2026-12-01] [--dir <目录>]", bin);
+                eprintln!("usage: {} save --peer <chat> [--id N ...] [--limit 20] [--since 2026-12-01] [--dir <directory>]", bin);
                 process::exit(1);
             }
             let mut peer = String::new();
@@ -524,7 +524,7 @@ pub(super) fn dispatch_command(
                     "--since" if i + 1 < sub_args.len() => { since = commands::parse_datetime(&sub_args[i + 1]).ok().map(|v| v as i64); i += 2; }
                     "--dated" => { by_msg_date = true; i += 1; }
                     a if a.starts_with("--") => {
-                        eprintln!("未知参数: {}（save 支持 --peer/--id/--dir/--limit/--since/--dated）", a);
+                        eprintln!("unknown argument: {} (save accepts --peer/--id/--dir/--limit/--since/--dated)", a);
                         process::exit(1);
                     }
                     _ => i += 1,
@@ -534,7 +534,7 @@ pub(super) fn dispatch_command(
         }
         "raw-getfile" => {
             if sub_args.len() < 2 {
-                eprintln!("用法: {} raw-getfile --loc-hex <hex> [--out <路径>] [--limit 1024] [--offset <int32>]", bin);
+                eprintln!("usage: {} raw-getfile --loc-hex <hex> [--out <path>] [--limit 1024] [--offset <int32>]", bin);
                 process::exit(1);
             }
             let (mut loc_hex, mut out, mut limit, mut start_off, mut once) = (String::new(), String::new(), 1024i32, 0i32, false);
@@ -566,14 +566,14 @@ pub(super) fn dispatch_command(
                     out = sub_args[i + 1].clone();
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（{} 支持 --peer/--id/--out）", sub_args[i], cmd);
+                    eprintln!("unknown argument: {} ({} accepts --peer/--id/--out)", sub_args[i], cmd);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if peer.is_empty() || id == 0 {
-                eprintln!("用法: {} {} --peer <名称/ID> --id <real_id> [--out <保存路径>]", bin, cmd);
+                eprintln!("usage: {} {} --peer <name/ID> --id <real_id> [--out <save path>]", bin, cmd);
                 process::exit(1);
             }
             if is_takeout {
@@ -590,14 +590,14 @@ pub(super) fn dispatch_command(
                     peer = sub_args[i + 1].clone();
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（download-self 支持 --peer）", sub_args[i]);
+                    eprintln!("unknown argument: {} (download-self accepts --peer)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if peer.is_empty() {
-                eprintln!("用法: {} download-self --peer <名称/ID>", bin);
+                eprintln!("usage: {} download-self --peer <name/ID>", bin);
                 process::exit(1);
             }
             commands::cmd_download_self(&mut conn, &peer, as_json)
@@ -613,18 +613,18 @@ pub(super) fn dispatch_command(
                     limit = sub_args[i + 1].parse().unwrap_or(50);
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（members 支持 --peer/--limit）", sub_args[i]);
+                    eprintln!("unknown argument: {} (members accepts --peer/--limit)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if peer.is_empty() {
-                eprintln!("用法: {} members --peer \"群名\" [--limit N]", bin);
+                eprintln!("usage: {} members --peer \"group name\" [--limit N]", bin);
                 process::exit(1);
             }
             if !(1..=200).contains(&limit) {
-                eprintln!("--limit 必须在 1..=200，收到 {}", limit);
+                eprintln!("--limit must be in 1..=200, got {}", limit);
                 process::exit(1);
             }
             commands::cmd_members(&mut conn, &peer, limit, as_json)
@@ -642,18 +642,18 @@ pub(super) fn dispatch_command(
                     limit = sub_args[i + 1].parse().unwrap_or(20);
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（mentions 支持 --peer/--limit）", sub_args[i]);
+                    eprintln!("unknown argument: {} (mentions accepts --peer/--limit)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if peer.is_empty() {
-                eprintln!("用法: {} mentions --peer \"群名\" [--limit N]", bin);
+                eprintln!("usage: {} mentions --peer \"group name\" [--limit N]", bin);
                 process::exit(1);
             }
             if !(1..=1000).contains(&limit) {
-                eprintln!("--limit 必须在 1..=1000，收到 {}", limit);
+                eprintln!("--limit must be in 1..=1000, got {}", limit);
                 process::exit(1);
             }
             commands::cmd_mentions(&mut conn, &peer, limit, as_json)
@@ -669,14 +669,14 @@ pub(super) fn dispatch_command(
                     max_id = sub_args[i + 1].parse().unwrap_or(0);
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（read 支持 --peer/--max-id）", sub_args[i]);
+                    eprintln!("unknown argument: {} (read accepts --peer/--max-id)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if peer.is_empty() {
-                eprintln!("用法: {} read --peer \"群名\" [--max-id N]", bin);
+                eprintln!("usage: {} read --peer \"group name\" [--max-id N]", bin);
                 process::exit(1);
             }
             commands::cmd_read(&mut conn, &peer, max_id, as_json)
@@ -693,7 +693,7 @@ pub(super) fn dispatch_command(
                     text = Some(sub_args[i + 1].clone());
                     i += 2;
                 } else {
-                    eprintln!("未知参数: {}（draft 只接受 --peer/--text）", sub_args[i]);
+                    eprintln!("unknown argument: {} (draft accepts only --peer/--text)", sub_args[i]);
                     process::exit(1);
                 }
             }
@@ -727,7 +727,7 @@ pub(super) fn dispatch_command(
                     timeout = sub_args[i + 1].parse().unwrap_or(60.0);
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（watch 支持 --peer/--all/--log/--from/--limit/--interval/--timeout）", sub_args[i]);
+                    eprintln!("unknown argument: {} (watch accepts --peer/--all/--log/--from/--limit/--interval/--timeout)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
@@ -736,11 +736,11 @@ pub(super) fn dispatch_command(
             let interval = interval.max(0.5);
             let timeout = if timeout <= 0.0 { 0.5 } else { timeout };
             if !(1..=1000).contains(&limit) {
-                eprintln!("--limit 必须在 1..=1000，收到 {}", limit);
+                eprintln!("--limit must be in 1..=1000, got {}", limit);
                 process::exit(1);
             }
             if !watch_all && peer == "self" && !sub_args.iter().any(|a| a == "--peer") {
-                eprintln!("用法: {} watch --peer <名称/ID> [--from <user_id>] [--interval S] [--timeout S] | --all [--log]", bin);
+                eprintln!("usage: {} watch --peer <name/ID> [--from <user_id>] [--interval S] [--timeout S] | --all [--log]", bin);
                 process::exit(1);
             }
             commands::cmd_watch(&mut conn, &peer, limit, interval, timeout, from_id, watch_all, log_enabled, as_json)
@@ -757,21 +757,21 @@ pub(super) fn dispatch_command(
                     i += 1;
                 } else if sub_args[i] == "--limit" && i + 1 < sub_args.len() {
                     limit = sub_args[i + 1].parse().unwrap_or_else(|_| {
-                        eprintln!("--limit 必须是数字，收到 {}", sub_args[i + 1]);
+                        eprintln!("--limit must be a number, got {}", sub_args[i + 1]);
                         process::exit(1);
                     });
                     i += 2;
                 } else {
-                    eprintln!("未知参数: {}（revoke 只接受 --peer/--all/--limit）", sub_args[i]);
+                    eprintln!("unknown argument: {} (revoke accepts only --peer/--all/--limit)", sub_args[i]);
                     process::exit(1);
                 }
             }
             if peer.is_empty() && !all_peers {
-                eprintln!("用法: {} revoke (--peer <会话> | --all) [--limit N]", bin);
+                eprintln!("usage: {} revoke (--peer <chat> | --all) [--limit N]", bin);
                 process::exit(1);
             }
             if !(1..=1000).contains(&limit) {
-                eprintln!("--limit 必须在 1..=1000，收到 {}", limit);
+                eprintln!("--limit must be in 1..=1000, got {}", limit);
                 process::exit(1);
             }
             commands::cmd_revoke(&mut conn, &peer, limit, all_peers, as_json)
@@ -787,7 +787,7 @@ pub(super) fn dispatch_command(
                     pts_arg = sub_args[i + 1].parse().ok();
                     i += 2;
                 } else {
-                    eprintln!("未知参数: {}（diff 只接受 --seconds/--pts）", sub_args[i]);
+                    eprintln!("unknown argument: {} (diff accepts only --seconds/--pts)", sub_args[i]);
                     process::exit(1);
                 }
             }
@@ -804,12 +804,12 @@ pub(super) fn dispatch_command(
                     upload = true;
                     i += 1;
                 } else {
-                    eprintln!("未知参数: {}（typing 只接受 --peer/--upload）", sub_args[i]);
+                    eprintln!("unknown argument: {} (typing accepts only --peer/--upload)", sub_args[i]);
                     process::exit(1);
                 }
             }
             if peer.is_empty() {
-                eprintln!("用法: {} typing --peer <名称/ID> [--upload]", bin);
+                eprintln!("usage: {} typing --peer <name/ID> [--upload]", bin);
                 process::exit(1);
             }
             commands::cmd_typing(&mut conn, &peer, upload, as_json)
@@ -846,34 +846,34 @@ pub(super) fn dispatch_command(
                     i += 2;
                 } else if sub_args[i] == "--interval" && i + 1 < sub_args.len() {
                     interval = sub_args[i + 1].parse().unwrap_or_else(|_| {
-                        eprintln!("--interval 必须是秒数，收到 {}", sub_args[i + 1]);
+                        eprintln!("--interval must be a number of seconds, got {}", sub_args[i + 1]);
                         process::exit(1);
                     });
                     i += 2;
                 } else if sub_args[i] == "--sweep" && i + 1 < sub_args.len() {
                     sweep = sub_args[i + 1].parse().unwrap_or_else(|_| {
-                        eprintln!("--sweep 必须是轮数，收到 {}", sub_args[i + 1]);
+                        eprintln!("--sweep must be a number of rounds, got {}", sub_args[i + 1]);
                         process::exit(1);
                     });
                     i += 2;
                 } else {
-                    eprintln!("未知参数: {}（daemon 接受 --interval/--sweep/--watch-ids/--autostart/--autostart-remove）", sub_args[i]);
+                    eprintln!("unknown argument: {} (daemon accepts --interval/--sweep/--watch-ids/--autostart/--autostart-remove)", sub_args[i]);
                     process::exit(1);
                 }
             }
             if !(5.0..=600.0).contains(&interval) {
-                eprintln!("--interval 必须在 5..=600 秒，收到 {}", interval);
+                eprintln!("--interval must be in 5..=600 seconds, got {}", interval);
                 process::exit(1);
             }
             if sweep > 1000 {
-                eprintln!("--sweep 必须在 0..=1000 轮，收到 {}", sweep);
+                eprintln!("--sweep must be in 0..=1000 rounds, got {}", sweep);
                 process::exit(1);
             }
             commands::cmd_daemon(&mut conn, interval, sweep, &watch_ids)
         }
         "rpc" => {
             if sub_args.is_empty() {
-                eprintln!("用法: {} rpc <METHOD> [--peer <名称/ID>] [--arg name=value]...", bin);
+                eprintln!("usage: {} rpc <METHOD> [--peer <name/ID>] [--arg name=value]...", bin);
                 process::exit(1);
             }
             let method = sub_args[0].clone();
@@ -886,7 +886,7 @@ pub(super) fn dispatch_command(
                 } else if sub_args[i] == "--arg" && i + 1 < sub_args.len() {
                     let spec = sub_args[i + 1].clone();
                     let (k, v) = spec.split_once('=').unwrap_or_else(|| {
-                        eprintln!("--arg 必须是 name=value");
+                        eprintln!("--arg must be name=value");
                         process::exit(1);
                     });
                     rpc_args.push((k.to_string(), v.to_string()));
@@ -905,27 +905,27 @@ pub(super) fn dispatch_command(
                     limit = sub_args[i + 1].parse().unwrap_or(20);
                     i += 2;
                 } else if sub_args[i].starts_with("--") {
-                    eprintln!("未知参数: {}（dialogs 支持 --limit）", sub_args[i]);
+                    eprintln!("unknown argument: {} (dialogs accepts --limit)", sub_args[i]);
                     process::exit(1);
                 } else {
                     i += 1;
                 }
             }
             if !(1..=1000).contains(&limit) {
-                eprintln!("--limit 必须在 1..=1000，收到 {}", limit);
+                eprintln!("--limit must be in 1..=1000, got {}", limit);
                 process::exit(1);
             }
             commands::cmd_dialogs(&mut conn, limit, as_json)
         }
         other => {
-            eprintln!("未知子命令: {}", other);
+            eprintln!("unknown command: {}", other);
             print_help(&profile);
             process::exit(1);
         }
     };
 
     if let Err(e) = res {
-        eprintln!("执行失败: {}", e);
+        eprintln!("command failed: {}", e);
         process::exit(1);
     }
 }

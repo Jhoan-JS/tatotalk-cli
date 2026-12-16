@@ -50,17 +50,17 @@ pub fn parse_dialogs_full(raw: &[u8]) -> Result<(Vec<DialogItem>, Vec<EntityName
     if ctor == C_MESSAGES_DIALOGS_SLICE {
         let _total_count = r.int().map_err(|e| e.to_string())?;
     } else if ctor != C_MESSAGES_DIALOGS {
-        return Err(format!("不是 messages.dialogs: 0x{:08X}", ctor));
+        return Err(format!("not messages.dialogs: 0x{:08X}", ctor));
     }
 
     // ---- ① dialogs ----
-    // Dialog 是**变长**结构（实测 52 或 56 字节，尾部随 flags 变化），
-    // 不能按固定长度顺序推进。改为：
-    //   ① 在 dialogs 区间内扫出所有 dialog 构造器的位置当边界
-    //   ② 每个 dialog 从自己的起点独立解析前 7 个定长字段
-    // 区间终点 = 从起点数够 n 个构造器之后的那个位置（也就是 messages vector 的起点）。
+    // Dialog is variable-length (observed 52 or 56 bytes; the tail changes with flags),
+    // so it cannot be walked at a fixed stride. Instead:
+    //   1. scan the dialogs region for every dialog constructor and use those offsets as bounds
+    //   2. parse the first 7 fixed-length fields of each dialog from its own start
+    // Region end = the offset after counting n constructors from the start (the messages vector).
     if r.ctor().map_err(|e| e.to_string())? != C_VECTOR {
-        return Err("期望 dialogs vector".to_string());
+        return Err("expected dialogs vector".to_string());
     }
     let n = r.int().map_err(|e| e.to_string())? as usize;
     let region_start = r.pos;
@@ -79,7 +79,7 @@ pub fn parse_dialogs_full(raw: &[u8]) -> Result<(Vec<DialogItem>, Vec<EntityName
     }
     if starts.len() != n {
         return Err(format!(
-            "dialogs 解析失败：期望 {} 个 dialog，只找到 {} 个构造器",
+            "dialogs parse failed: expected {} dialogs, found {} constructors",
             n,
             starts.len()
         ));
@@ -109,9 +109,9 @@ pub fn parse_dialogs_full(raw: &[u8]) -> Result<(Vec<DialogItem>, Vec<EntityName
         dialogs.push(DialogItem { ptype, peer_id, top_message, unread, mentions });
     }
 
-    // 跳过 dialog 区间，落到 messages vector
+    // Skip the dialog region and land on the messages vector
     r.pos = *starts.last().unwrap_or(&region_start);
-    // 从最后一个 dialog 起点往后找 messages vector
+    // From the last dialog start, search forward for the messages vector
     let vpat = C_VECTOR.to_le_bytes();
     let mut p2 = r.pos;
     while p2 + 8 <= raw.len() {
@@ -122,18 +122,19 @@ pub fn parse_dialogs_full(raw: &[u8]) -> Result<(Vec<DialogItem>, Vec<EntityName
     }
     r.pos = p2;
 
-    // ---- ② messages：跳过 ----
-    // 服务端忽略 limit，一次返回所有会话。
-    // messages 区的结束位置不能靠「数 n_msg 个构造器」——消息体里也可能出现
-    // 0x81FF9C4A 字节。这里换个更稳的判据：chats vector 的 count 必然等于
-    // dialogs 里 channel+chat 的**去重数量**，用它反推位置。
+    // ---- messages: skip ----
+    // The server ignores limit and returns every dialog at once.
+    // The end of the messages region cannot be found by counting n_msg constructors:
+    // message bodies can also contain the 0x81FF9C4A bytes. Use a stabler check:
+    // the chats vector count equals the number of unique channel+chat peers in dialogs,
+    // and that count locates the vector.
     if r.ctor().map_err(|e| e.to_string())? != C_VECTOR {
-        return Err("期望 messages vector".to_string());
+        return Err("expected messages vector".to_string());
     }
     let _n_msg = r.int().map_err(|e| e.to_string())?;
     let msg_region_start = r.pos;
 
-    // 统计 dialogs 里出现的 channel/chat 去重数，作为 chats 的期望条数
+    // Count unique channel/chat peers in dialogs; that is the expected chats length
     let mut expect_chats: Vec<u32> = dialogs
         .iter()
         .filter(|d| d.ptype == "channel" || d.ptype == "chat")
@@ -143,7 +144,7 @@ pub fn parse_dialogs_full(raw: &[u8]) -> Result<(Vec<DialogItem>, Vec<EntityName
     expect_chats.dedup();
     let expect_chat_count = expect_chats.len();
 
-    // 在 messages 区之后找「count == expect_chat_count 且紧接着是合法 chat ctor」的 vector
+    // After the messages region, find a vector whose count == expect_chat_count and whose next ctor is a valid chat
     let vpat = C_VECTOR.to_le_bytes();
     let mut found = None;
     let mut p = msg_region_start;
@@ -151,7 +152,7 @@ pub fn parse_dialogs_full(raw: &[u8]) -> Result<(Vec<DialogItem>, Vec<EntityName
         if raw[p..p + 4] == vpat {
             let cnt = u32::from_le_bytes([raw[p + 4], raw[p + 5], raw[p + 6], raw[p + 7]]) as usize;
             if cnt == expect_chat_count {
-                // 校验：紧随其后（或 count=0 时跳过）应当是合法 chat ctor
+                // Check: the next ctor (or nothing, when count=0) must be a valid chat ctor
                 if cnt == 0 {
                     found = Some(p);
                     break;
@@ -175,16 +176,16 @@ pub fn parse_dialogs_full(raw: &[u8]) -> Result<(Vec<DialogItem>, Vec<EntityName
         Some(pos) => r.pos = pos,
         None => {
             return Err(format!(
-                "定位 chats 向量失败（期望 {} 个 chat/channel）",
+                "failed to locate chats vector (expected {} chat/channel)",
                 expect_chat_count
             ))
         }
     }
 
     // ---- ③ chats ----
-    // chat/channel 的 title 之后有变长尾部（photo/date/username/...），
-    // 无法逐字段精确跳过。所以每个实体只解前 5 个字段取名字，
-    // 下一条的起点靠「扫描下一个合法实体构造器」定位。
+    // After a chat/channel title there is a variable-length tail (photo/date/username/...),
+    // which cannot be skipped field by field. Read only the first 5 fields for the name;
+    // the next record starts at the next valid entity constructor.
     let mut entities = Vec::new();
     if r.remaining() >= 8 && r.peek_uint() == Some(C_VECTOR) {
         r.ctor().ok();
@@ -200,10 +201,10 @@ pub fn parse_dialogs_full(raw: &[u8]) -> Result<(Vec<DialogItem>, Vec<EntityName
                 entities.push(e);
             }
         }
-        // 推进到 chats 区结束之后
+        // Advance past the end of the chats region
         if let Some(&last) = starts.last() {
             r.pos = last;
-            // 从最后一个 chat 起点往后找 users vector
+            // From the last chat start, search forward for the users vector
             let vpat = C_VECTOR.to_le_bytes();
             let mut p = r.pos;
             while p + 8 <= raw.len() {
@@ -236,8 +237,8 @@ pub fn parse_dialogs_full(raw: &[u8]) -> Result<(Vec<DialogItem>, Vec<EntityName
     Ok((dialogs, entities))
 }
 
-/// 从 `from` 开始向后扫描，收集最多 `want` 个合法实体构造器的位置。
-/// `chats=true` 认 channel/chat，否则认 user。
+/// Scan forward from `from` and collect at most `want` offsets of valid entity constructors.
+/// `chats=true` accepts channel/chat; otherwise accept user.
 
 pub fn parse_dialogs(raw: &[u8]) -> Result<Vec<DialogItem>, String> {
     let mut r = TLReader::new(raw);
@@ -245,17 +246,17 @@ pub fn parse_dialogs(raw: &[u8]) -> Result<Vec<DialogItem>, String> {
     if ctor == C_MESSAGES_DIALOGS_SLICE {
         let _total_count = r.int().map_err(|e| e.to_string())?;
     } else if ctor != C_MESSAGES_DIALOGS {
-        return Err(format!("不是 messages.dialogs: 0x{:08X}", ctor));
+        return Err(format!("not messages.dialogs: 0x{:08X}", ctor));
     }
 
     let vec_ctor = r.ctor().map_err(|e| e.to_string())?;
     if vec_ctor != C_VECTOR {
-        return Err(format!("期望 dialogs vector，实际 0x{:08X}", vec_ctor));
+        return Err(format!("expected dialogs vector, got 0x{:08X}", vec_ctor));
     }
     let n = r.int().map_err(|e| e.to_string())? as usize;
 
     let out = Vec::with_capacity(n);
-    // Dialog 有变长尾部，无法顺序精确跳过；改为按 ctor 出现位置扫描。
+    // Dialog has a variable-length tail and cannot be skipped field by field; scan for ctor offsets instead.
     let pat1 = C_DIALOG.to_le_bytes();
     let pat2 = C_DIALOG_V2.to_le_bytes();
     let mut starts = Vec::new();

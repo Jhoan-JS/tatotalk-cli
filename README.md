@@ -1,32 +1,30 @@
 # TatoTalk CLI
 
-[简体中文](README.md) | [English](README_EN.md)
+Pure-protocol **Rust** CLI and MTProto 2.0 library for **Tato Talk** (formerly Potato Chat, [https://tatotalk.cc/](https://tatotalk.cc/)).
 
-**Tato Talk**（原 Potato Chat，官网：[https://tatotalk.cc/](https://tatotalk.cc/)）纯协议 **Rust** 原生单文件 CLI 与 MTProto 2.0 协议库。
-
-> 无需 GUI 自动化或桌面端注入，直连 DC 节点收发消息、断点续传媒体、采集本地消息日志与防撤回对照，同时为命令行用户和 AI Agent（支持 `--json`）提供开箱即用的标准化接口。
+> Zero GUI automation or UI-tree scraping. Connects directly to Tato Talk / Potato DC servers for messaging, resumable media transfers, local append-only archiving, and anti-revoke auditing — designed for both human operators and AI agents (`--json`).
 
 ---
 
-## 核心特性
+## Key Features
 
-- **纯协议零运行时依赖**：内建完整的 MTProto 2.0 加密信封（AES-256-IGE / AES-256-CTR / SHA-256 / SHA-1）、Abridged 分帧与 `obfuscated2` 64 字节传输混淆，支持直连与 SOCKS5 代理。
-- **40+ 实用子命令**：覆盖会话管理、历史读取、跨会话聚合（`digest`）、全量导出（`txt`/`md`/`json`/`jsonl`）、关键词搜索、消息发送/编辑/撤回/转发/置顶、大文件分片上传与断点续传下载。
-- **被动防撤回与单连接本地 RPC**：`daemon` 持续将所有会话新消息写入本地 append-only `msglog/*.jsonl` 并巡检撤回/编辑事件（`events.jsonl`）；同时暴露带随机 Token 的 `127.0.0.1` 本地 RPC，供 `send` / `edit` / `history --json` 毫秒级复用长连接，避免多进程抢占 `authkey.bin` 触发服务端互踢。
-- **1280 个逆向 TL 构造器**：覆盖 38 个命名空间，可通过 `tatotalk schema <关键词>` 与 `tatotalk rpc <METHOD>` 直接调用任意底层接口。
-- **Library + Binary 双形态**：既可作为独立二进制 `tatotalk` 使用，也可作为 Rust crate `tatotalk-cli` 被上层自动化工具通过 `CliProfile` 嵌入封装。
+- **Zero External Crypto Dependencies**: Pure-Rust implementation of MTProto 2.0 envelopes (AES-256-IGE / AES-256-CTR / SHA-256 / SHA-1), Abridged framing, and 64-byte `obfuscated2` transport obfuscation, supporting direct TCP and SOCKS5 proxies.
+- **40+ Subcommands**: Dialog inspection, message history, cross-chat `digest`, full history export (`txt`/`md`/`json`/`jsonl`), search, send/edit/delete/forward/pin, 32 KB chunked uploads, and streaming resumable downloads.
+- **Passive Anti-Revoke & Local Single-Connection RPC**: `daemon` continuously archives new messages to `msglog/*.jsonl` and sweeps for deletions/edits into `events.jsonl`, while exposing an authenticated `127.0.0.1` local RPC socket so `send`, `edit`, and `history --json` reuse the active connection in <100 ms without triggering multi-connection disconnects.
+- **1,280 Reversed TL Constructors**: Covers 38 namespaces; search via `tatotalk schema <keyword>` and invoke any raw method via `tatotalk rpc <METHOD>`.
+- **Library + Binary Crate**: Usable as a standalone `tatotalk` binary or imported as the `tatotalk_cli` Rust crate with customizable `CliProfile` defaults.
 
 ---
 
-## 协议与架构分层
+## Architecture
 
 ```
 ┌────────────────────────────────────────────────────────┐
 │  CLI / Library Layer (src/cli.rs, src/commands/*)      │
-│  40+ 子命令 · --json 输出 · daemon_rpc 本地长连接复用   │
+│  40+ commands · --json output · daemon_rpc reuse       │
 ├────────────────────────────────────────────────────────┤
 │  TL Serialization & Schema (src/tl.rs, src/schema.rs)  │
-│  1280 个构造器 · 实体/消息/媒体解析 (src/types.rs)       │
+│  1,280 constructors · entity/media parsers (types.rs)  │
 ├────────────────────────────────────────────────────────┤
 │  MTProto 2.0 Envelope (src/transport.rs, src/crypto.rs)│
 │  auth_key_id(8) | msg_key(16) | AES-IGE(inner)         │
@@ -39,11 +37,11 @@
 
 ---
 
-## 快速开始
+## Quick Start
 
-### 1. 编译构建
+### 1. Build from Source
 
-需要 Rust toolchain（1.70+）：
+Requires Rust 1.70+:
 
 ```bash
 git clone https://github.com/<your-username>/tatotalk-cli.git
@@ -51,26 +49,29 @@ cd tatotalk-cli
 cargo build --release
 ```
 
-生成的可执行文件位于 `target/release/tatotalk`（Windows 为 `target/release/tatotalk.exe`）。
+The compiled binary is at `target/release/tatotalk` (`target\release\tatotalk.exe` on Windows).
 
-> 若仓库路径含非 ASCII 字符或仅安装 GNU 工具链（Windows），可指定：`CARGO_TARGET_DIR=/tmp/tatotalk-target cargo build --release`。
+> If the repo path contains non-ASCII characters, or you only have the GNU toolchain on Windows, you can set `CARGO_TARGET_DIR` to an ASCII path such as `CARGO_TARGET_DIR=/tmp/tatotalk-target cargo build --release`.
 
-### 2. 提取 AuthKey（仅需一次）
+### 2. Extract AuthKey (One-Time Setup)
 
-`tatotalk` 复用桌面端已登录会话的 256 字节 MTProto `AuthKey`（本地缓存于 `authkey.bin`，不储存账号密码，也不会与桌面端互踢）：
+`tatotalk` reuses the 256-byte MTProto `AuthKey` from an active desktop login session without storing your password or kicking the desktop client:
 
-1. 在本地打开并登录 **Tato Talk**（`Tatotalk.exe`）或 **Potato Desktop**（`Potato.exe`）。
-2. 先以只读模式（默认 `--dry-run`）验证扫描结果：
+1. Sign in to **Tato Talk** (`Tatotalk.exe`) or **Potato Desktop** (`Potato.exe`).
+2. Run a read-only dry run first (lists candidates by `key_id`, never prints the key):
    ```bash
    python scripts/extract-authkey.py
    ```
-3. 确认命中有效密钥后写入本地缓存：
+3. Save a candidate. The desktop process often holds several keys; a `-404` or `401 SESSION_REVOKED` means try the next one:
    ```bash
    python scripts/extract-authkey.py --save
+   python scripts/extract-authkey.py --save --index 2
+   python scripts/extract-authkey.py --save --key-id 0x0123456789ABCDEF
+   python scripts/extract-authkey.py --save-all
    ```
-   默认保存至 `%APPDATA%\tatotalk-cli\authkey.bin`（或 `$TATOTALK_HOME/authkey.bin`），Windows 下会自动收紧 ACL 仅当前用户可读写。
+   Default path: `%APPDATA%\tatotalk-cli\authkey.bin` on Windows, or `$TATOTALK_HOME/authkey.bin`. Owner-only ACLs are applied on Windows. See [docs/04-pitfalls.md](docs/04-pitfalls.md) §7 for how each failure mode maps to the wrong key or DC.
 
-### 3. 验证连通性
+### 3. Verify Connection
 
 ```bash
 tatotalk status
@@ -78,39 +79,46 @@ tatotalk --json status
 tatotalk dialogs --limit 20
 ```
 
+Verbose handshake tracing:
+
+```powershell
+$env:TATOTALK_DEBUG = "1"
+.\target\release\tatotalk.exe --endpoint HOST:PORT status
+```
+
 ---
 
-## 常用命令速查
+## Command Overview
 
-| 分类 | 命令 | 说明 |
+| Category | Commands | Summary |
 | :--- | :--- | :--- |
-| **连通与解析** | `status` / `resolve <名称>` | 自检协议连接状态 / 显示名转 `channel_`/`user_` Peer 与 `access_hash` |
-| **会话与群组** | `dialogs` / `groups` / `chatinfo` / `members` / `pinned` / `unread` / `mentions` / `read` / `readall` | 列会话、群详情、成员、@提及与已读标记 |
-| **历史与搜索** | `history` / `get` / `digest` / `export` / `search` | 读历史（支持 `--days`/`--since`/`--until`/`--from`）、跨会话聚合、导出 `jsonl`、关键字搜索 |
-| **消息操作** | `send` / `edit` / `delete` / `forward` / `pin` / `set-photo` / `draft` | 发文本（支持 `--text-file`/`--stdin`/`--reply-to`）、编辑、批量撤回、转发、置顶、写剪贴板 |
-| **媒体传输** | `send-photo` / `send-media` / `download` / `save` | 32KB 分片上传；`download` 流式写入 `.part` 支持断点续传；`save` 按日期批量归档 |
-| **采集防撤回** | `daemon` / `watch` / `revoke` / `events` / `feed` / `live` / `typing` / `diff` | 常驻采集进 `msglog/`、本地 RPC 复用、撤回/编辑对比与实时状态 |
-| **底层协议** | `schema [关键词]` / `rpc <METHOD>` / `raw-getfile` | 检索 1280 个 TL 构造器并直接发起原始 RPC 调用 |
+| **Connection & Peers** | `status`, `resolve <name>` | Check protocol state / resolve display name to `channel_`/`user_` peer & `access_hash` |
+| **Dialogs & Groups** | `dialogs`, `groups`, `chatinfo`, `members`, `pinned`, `unread`, `mentions`, `read`, `readall` | List chats, inspect info/members, manage unread/mentions |
+| **History & Search** | `history`, `get`, `digest`, `export`, `search` | Read history (`--days`/`--since`/`--until`/`--from`), cross-chat digest, export `jsonl`, search |
+| **Messaging** | `send`, `edit`, `delete`, `forward`, `pin`, `set-photo`, `draft` | Send text (`--text-file`/`--stdin`/`--reply-to`), edit, batch delete, forward, pin, copy draft |
+| **Media Transfer** | `send-photo`, `send-media`, `download`, `save` | 32 KB chunked upload; `.part` resumable downloads; date-organized batch save |
+| **Daemon & Audit** | `daemon`, `watch`, `revoke`, `events`, `feed`, `live`, `typing`, `diff` | Background archiver, local RPC server, anti-revoke comparison, typing/upload status |
+| **Low-Level TL** | `schema [keyword]`, `rpc <METHOD>`, `raw-getfile` | Inspect 1,280 TL constructors and invoke raw RPC methods |
 
-> 完整参数说明与 JSON 示例请查阅 [`docs/02-cli-reference.md`](docs/02-cli-reference.md)。
+> See [`docs/02-cli-reference.md`](docs/02-cli-reference.md) for full flags and JSON schemas.
 
 ---
 
-## 环境变量配置
+## Environment Variables
 
-| 变量名 | 默认值 | 说明 |
+| Variable | Default | Description |
 | :--- | :--- | :--- |
-| `TATOTALK_HOME` | Windows: `%APPDATA%\tatotalk-cli`<br>Unix: `~/.local/share/tatotalk-cli` | 存放 `authkey.bin`、`msglog/`、`events.jsonl`、`daemon-rpc.json` 等本地数据 |
-| `TATOTALK_PROXY` | 无（直连） | 默认 SOCKS5 代理地址（如 `127.0.0.1:1080`）；命令行 `--proxy` 优先级更高 |
-| `TATOTALK_DOWNLOAD_DIR` | `./downloads` | 省略 `download --out` 或 `save --dir` 时的默认保存目录 |
-| `TATOTALK_EXPECT_KEY_ID` | 无 | 可选的 64 位十六进制 `auth_key_id` 校验值（防误用其他账号密钥） |
-| `TATOTALK_DEBUG` | `0` | 设为 `1` 时打印详细的 DC 端点探测与握手过程日志 |
+| `TATOTALK_HOME` | Windows: `%APPDATA%\tatotalk-cli`<br>Unix: `~/.local/share/tatotalk-cli` | Directory for `authkey.bin`, `msglog/`, `events.jsonl`, `daemon-rpc.json` |
+| `TATOTALK_PROXY` | None (direct) | Default SOCKS5 proxy (`host:port`); overridden by `--proxy` |
+| `TATOTALK_DOWNLOAD_DIR` | `./downloads` | Default base directory for `download` and `save` |
+| `TATOTALK_EXPECT_KEY_ID` | None | Optional 64-bit hex `auth_key_id` guard |
+| `TATOTALK_DEBUG` | `0` | Set to `1` to print TCP connect, obfuscated2, handshake, and frame I/O |
 
 ---
 
-## 作为 Rust 库集成
+## Using as a Rust Library
 
-`tatotalk-cli` 同时导出 library crate `tatotalk_cli`，可在下游工程中复用全部协议栈与 CLI 能力，并通过 `CliProfile` 定制路径和默认值：
+`tatotalk-cli` also exports the library crate `tatotalk_cli`. Downstream tools can reuse the full protocol stack and customize paths through `CliProfile`:
 
 ```rust
 use std::env;
@@ -130,24 +138,24 @@ fn main() {
 
 ---
 
-## 协议与逆向文档导航
+## Technical Documentation
 
-所有技术文档均位于 [`docs/`](docs/README.md)：
+All protocol reverse-engineering notes are in English under [`docs/`](docs/README.md):
 
-| 文档 | 内容摘要 |
+| Document | Summary |
 | :--- | :--- |
-| [01 · 传输栈架构](docs/01-architecture.md) | MTProto 2.0、Abridged 分帧、`obfuscated2` 64 字节握手与会话生命周期 |
-| [02 · CLI 参考手册](docs/02-cli-reference.md) | 全部子命令参数、输出格式、`--json` 字段与高频组合用法 |
-| [03 · TL 线格式](docs/03-tl-wire-format.md) | 与上游 Telegram 差异字段的逐字节 TL 布局（`message`、`sendMedia`、`search` 等） |
-| [04 · 踩坑记录](docs/04-pitfalls.md) | 握手静默、`msgs_ack` Vector 校验、peer 宽度错位等已验证解法 |
-| [05 · 逆向方法论](docs/05-reversing-method.md) | 静态符号定位、Frida 动态 Hook 与自证断言规范 |
-| [06 · 本地日志与防撤回](docs/06-msglog-antirevoke.md) | `msglog/*.jsonl` 追加写入、轮转归档与撤回/编辑对照边界 |
-| [07 · 媒体下载协议](docs/07-download-protocol.md) | `upload.getFile` 位置映射公式、`messageMediaDocument` 内层构造器与断点续传 |
+| [01 · Transport stack](docs/01-architecture.md) | MTProto 2.0, Abridged framing, `obfuscated2` 64-byte handshake, session lifetime |
+| [02 · CLI reference](docs/02-cli-reference.md) | Every subcommand, output format, `--json` fields, common combinations |
+| [03 · TL wire format](docs/03-tl-wire-format.md) | Byte-offset TL layouts that differ from upstream Telegram |
+| [04 · Pitfalls](docs/04-pitfalls.md) | Verified fixes for silent handshake, peer width, multiple AuthKeys, and more |
+| [05 · Reversing method](docs/05-reversing-method.md) | Static symbols, Frida hooks, self-checking probes |
+| [06 · Local log and anti-revoke](docs/06-msglog-antirevoke.md) | `msglog/*.jsonl`, rotation, revoke/edit audit boundaries |
+| [07 · Media download protocol](docs/07-download-protocol.md) | `upload.getFile` location mapping, resume, media constructors |
 
 ---
 
-## 安全与免责声明
+## Security & Disclaimer
 
-- **凭据保密**：`authkey.bin` 等价于已登录会话的完整控制权，`msglog/` 与 `events.jsonl` 包含明文聊天记录，**切勿上传至任何仓库或外传**。详情见 [`SECURITY.md`](SECURITY.md)。
-- **合规边界**：本项目仅用于协议互操作性研究、个人消息归档备份与合法自动化场景，与 Tato Talk / Potato 官方无任何隶属或合作关系。请遵守当地法律法规及服务条款。
-- **开源协议**：基于 [MIT License](LICENSE) 开源。
+- Keep `authkey.bin`, `msglog/`, and `events.jsonl` strictly private; `authkey.bin` grants full session access to your account. See [`SECURITY.md`](SECURITY.md).
+- Provided for protocol research, personal backup, and authorized automation only. Not affiliated with Tato Talk / Potato.
+- Licensed under the [MIT License](LICENSE).

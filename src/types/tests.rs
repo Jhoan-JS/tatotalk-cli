@@ -4,15 +4,16 @@ mod tests {
 
     fn le32(v: u32) -> [u8; 4] { v.to_le_bytes() }
 
-    /// 2026-11-18 回归：msgs_ack#62D6B459 曾被误当成 updateNewChannelMessages，
-    /// 导致「没落库也报含新消息」。现在必须要求紧跟 message#81FF9C4A。
+    /// 2026-11-18 regression: msgs_ack#62D6B459 was mistaken for updateNewChannelMessages,
+    /// so a packet with nothing stored was reported as containing a new message.
+    /// The following ctor must now be message#81FF9C4A.
     #[test]
     fn ack_ctor_is_not_message_update() {
         let mut raw = Vec::new();
         raw.extend_from_slice(&0x74AE4240u32.to_le_bytes()); // updates
         raw.extend_from_slice(&C_VECTOR.to_le_bytes());
         raw.extend_from_slice(&le32(1));
-        raw.extend_from_slice(&0x62D6B459u32.to_le_bytes()); // msgs_ack（旧代码误认）
+        raw.extend_from_slice(&0x62D6B459u32.to_le_bytes()); // msgs_ack (old code misread this)
         raw.extend_from_slice(&le32(4));
         raw.extend_from_slice(&le32(123));
         assert_eq!(count_message_updates(&raw), 0);
@@ -26,7 +27,7 @@ mod tests {
         raw.extend_from_slice(&le32(1));
         raw.extend_from_slice(&C_UPDATE_NEW_CHANNEL_MESSAGE.to_le_bytes()); // 0x62BA04D9
         raw.extend_from_slice(&0x81FF9C4Au32.to_le_bytes());               // message
-        raw.extend_from_slice(&le32(0));                                    // flags 占位
+        raw.extend_from_slice(&le32(0));                                    // flags placeholder
         assert_eq!(count_message_updates(&raw), 1);
     }
 
@@ -37,12 +38,12 @@ mod tests {
         raw.extend_from_slice(&C_VECTOR.to_le_bytes());
         raw.extend_from_slice(&le32(1));
         raw.extend_from_slice(&C_UPDATE_NEW_MESSAGE.to_le_bytes());
-        raw.extend_from_slice(&le32(0)); // 后面不是 message
+        raw.extend_from_slice(&le32(0)); // not followed by message
         assert_eq!(count_message_updates(&raw), 0);
     }
 
-    /// 2026-11-19 回归：rpc_error 的 message 是 TL string（带长度前缀），
-    /// 以前直接 lossy 整段，报错信息开头多一个长度字节。
+    /// 2026-11-19 regression: rpc_error.message is a length-prefixed TL string.
+    /// The old code lossy-decoded the whole tail, so the error text started with an extra length byte.
     #[test]
     fn rpc_error_message_strips_length_prefix() {
         let mut raw = Vec::new();
@@ -52,7 +53,7 @@ mod tests {
         raw.extend_from_slice(b"CHANNEL_PRIVATE");
         assert_eq!(rpc_error_message(&raw), "CHANNEL_PRIVATE");
 
-        // 4 字节前缀（len >= 254）
+        // 4-byte prefix (len >= 254)
         let mut long_raw = Vec::new();
         long_raw.extend_from_slice(&0x2144CA19u32.to_le_bytes());
         long_raw.extend_from_slice(&420i32.to_le_bytes());
@@ -64,7 +65,7 @@ mod tests {
         assert!(rpc_error_message(&long_raw).starts_with("xxx"));
     }
 
-    /// 2026-11-19 回归：judge_response 对 rpc_error 应给出干净的错误文本
+    /// 2026-11-19 regression: judge_response should return clean error text for rpc_error.
     #[test]
     fn judge_response_rpc_error_clean_text() {
         let mut raw = Vec::new();
@@ -72,9 +73,9 @@ mod tests {
         raw.extend_from_slice(&400i32.to_le_bytes());
         raw.push(15u8);
         raw.extend_from_slice(b"CHANNEL_PRIVATE");
-        let err = judge_response(&raw, "测试").unwrap_err();
-        assert!(err.contains("CHANNEL_PRIVATE"), "实际: {}", err);
-        assert!(!err.contains('\u{0f}'), "长度前缀泄漏: {:?}", err);
+        let err = judge_response(&raw, "test").unwrap_err();
+        assert!(err.contains("CHANNEL_PRIVATE"), "actual: {}", err);
+        assert!(!err.contains('\u{0f}'), "length prefix leaked: {:?}", err);
     }
 }
 
@@ -126,14 +127,14 @@ mod meta_tests {
         raw.extend_from_slice(&tl_str("Alice"));
         raw.extend_from_slice(&tl_str("alice_demo"));
 
-        // user#2E13F4C3: 仅 username (flags=0x00000009: hash + username)
+        // user#2E13F4C3: username only (flags=0x00000009: hash + username)
         raw.extend_from_slice(&C_USER.to_le_bytes());
         raw.extend_from_slice(&0x00000009u32.to_le_bytes());
         raw.extend_from_slice(&10000002u32.to_le_bytes());
         raw.extend_from_slice(&0x8877665544332211u64.to_le_bytes());
         raw.extend_from_slice(&tl_str("bob_demo"));
 
-        // user#BCB626C1: 旧版兼容
+        // user#BCB626C1: legacy compatibility
         raw.extend_from_slice(&C_USER_POTATO.to_le_bytes());
         raw.extend_from_slice(&0x1000187Bu32.to_le_bytes());
         raw.extend_from_slice(&0x1000u32.to_le_bytes());

@@ -1,4 +1,4 @@
-// MTProto 2.0 传输层：Obfuscated2, Abridged, SOCKS5, 状态机与 RPC 调用
+// MTProto 2.0 transport: Obfuscated2, Abridged, SOCKS5, state machine, and RPC calls
 
 use std::fs;
 use std::io::{Read, Write};
@@ -11,8 +11,8 @@ use crate::tl::TLReader;
 pub const DEFAULT_HOST: &str = "13.248.205.64";
 pub const DEFAULT_PORT: u16 = 20334;
 pub const DEFAULT_SALT: u64 = 0;
-/// DC 端点候选（2026-11-20：默认 IP 被 RST，GUI 正连的 13.248.181.102 可用）。
-/// 顺序：上次成功端点 > GUI 实测端点 > 静态候选，全部握手失败才报错。
+/// DC endpoint candidates (2026-11-20: the default IP was RST; the GUI's live peer 13.248.181.102 works).
+/// Order: last successful endpoint > GUI-observed endpoint > static candidates. Error only after every handshake fails.
 pub const ENDPOINT_CANDIDATES: &[&str] = &[
     "99.83.190.138:20334",
     "166.117.108.78:20334",
@@ -22,8 +22,8 @@ pub const ENDPOINT_CANDIDATES: &[&str] = &[
     "99.83.238.191:20335",
 ];
 
-/// 从 netstat 输出里找「别的进程正 ESTABLISHED 到 :20334/:20335」的对端，作为候选端点。
-/// 用途：DC 会换 IP，GUI 实时连着的那个就是当前可用的。
+/// Scan netstat output for peers another process has ESTABLISHED to :20334/:20335, and use them as candidate endpoints.
+/// DC IPs change; the peer the GUI is connected to right now is the one that currently works.
 fn gui_endpoint_candidates(netstat_out: &str) -> Vec<String> {
     let mut out = vec![];
     for line in netstat_out.lines() {
@@ -53,8 +53,8 @@ fn gui_endpoint_candidates(netstat_out: &str) -> Vec<String> {
     out
 }
 
-/// 连接路径候选：显式/环境变量给了代理时，代理失败后**自动回退直连**；
-/// 没给代理就只走直连（绝不猜本地端口 —— "端口有人在听"≠可用代理，归属不可判定）。
+/// Connection-path candidates: if a proxy is set explicitly or via the environment, **automatically fall back to direct** after the proxy fails;
+/// with no proxy, use direct only (never guess a local port — "something is listening" is not a usable proxy, and ownership cannot be determined).
 fn proxy_variants(explicit: Option<&str>) -> Vec<Option<String>> {
     let mut out: Vec<Option<String>> = Vec::new();
     if let Some(p) = explicit {
@@ -63,11 +63,11 @@ fn proxy_variants(explicit: Option<&str>) -> Vec<Option<String>> {
             out.push(Some(t.to_string()));
         }
     }
-    out.push(None); // 直连兜底（永远保留）
+    out.push(None); // Direct-connect fallback (always kept)
     out
 }
 
-/// 端点候选顺序：last_good 最先（命中概率最高），GUI 实测次之，静态列表兜底。
+/// Endpoint candidate order: last_good first (highest hit rate), then the GUI-observed peer, then the static list.
 fn endpoint_candidates(last_good: Option<&str>, netstat_out: Option<&str>) -> Vec<String> {
     let mut eps: Vec<String> = vec![];
     if let Some(l) = last_good {
@@ -118,7 +118,7 @@ fn save_last_good_endpoint(ep: &str) {
     let _ = std::fs::write(p, format!("{{\"endpoint\":\"{}\"}}\n", ep));
 }
 
-/// netstat 探测 GUI 正用的端点（隐藏窗口）。
+/// Probe the endpoint the GUI is using via netstat (hidden window).
 #[allow(dead_code)]
 fn probe_gui_endpoint() -> Option<String> {
     #[cfg(windows)]
@@ -140,7 +140,7 @@ fn probe_gui_endpoint() -> Option<String> {
 }
 // auth_key_id is computed dynamically from authkey.bin via calc_key_id().
 
-// 常用 MTProto 构造器
+// Common MTProto constructors
 pub const CTOR_PING: u32 = 0x7ABE77EC;
 pub const CTOR_PONG: u32 = 0x347773C5;
 pub const CTOR_NEW_SESSION_CREATED: u32 = 0x9EC20908;
@@ -150,9 +150,9 @@ pub const CTOR_VECTOR: u32 = 0x1CB5C415;
 pub const CTOR_BAD_MSG_NOTIFICATION: u32 = 0xA7EFF811;
 pub const CTOR_MSG_CONTAINER: u32 = 0x73F1F8DC;
 
-/// 构造合法的 `msgs_ack#62d6b459 msg_ids:Vector<long>`（必须带 Vector 构造器 0x1CB5C415）。
-/// 旧版漏写 Vector 构造器，2026-11-28 起服务端严审 TL 后收到畸形 ack 直接回未加密 -404 并断连，
-/// 导致同连接第 2 个 RPC（status 的 getUsers、history 的 getHistory 等）全部失败。
+/// Build a valid `msgs_ack#62d6b459 msg_ids:Vector<long>` (must include Vector constructor 0x1CB5C415).
+/// Older builds omitted the Vector constructor. Since 2026-11-28 the server strictly checks TL and replies to a malformed ack with an unencrypted -404, then drops the connection,
+/// so the second RPC on the same connection (getUsers for status, getHistory for history, and so on) all fail.
 fn build_msgs_ack(msg_id: i64) -> Vec<u8> {
     let mut ack = Vec::with_capacity(20);
     ack.extend_from_slice(&CTOR_MSGS_ACK.to_le_bytes());
@@ -180,7 +180,7 @@ pub struct PotatoConnection {
     stream: TcpStream,
     enc: crypto::Aes256Ctr,
     dec: crypto::Aes256Ctr,
-    /// 服务端主动推送的 updates 包（invoke/poll 期间顺带收集，供上层解析 typing/上传状态）
+    /// Server-pushed updates packets (collected during invoke/poll for the upper layer to parse typing/upload state)
     pub pending_updates: Vec<Vec<u8>>,
 }
 
@@ -264,21 +264,21 @@ impl PotatoConnection {
         Self::new_at(proxy, timeout_secs, None)
     }
 
-    /// 允许指定端点`endpoint = Some("99.83.238.191:20335")`。
-    /// 用途：把文件从别的 DC 拉回来时必须连到**那个 DC**，
-    /// 否则服务端对 upload.getFile 静默不回包。
+    /// Allows an explicit endpoint, `endpoint = Some("99.83.238.191:20335")`.
+    /// Fetching a file from another DC requires connecting to **that DC**;
+    /// otherwise the server silently does not reply to upload.getFile.
     pub fn new_at(
         proxy: Option<&str>,
         timeout_secs: u64,
         endpoint: Option<&str>,
     ) -> Result<Self, String> {
-        // 显式指定端点时不做 failover（上传跨 DC 文件等场景必须用指定端点）
+        // No failover when an endpoint is explicit (cross-DC file upload and similar cases must use the given endpoint)
         if let Some(ep) = endpoint {
             return Self::new_endpoint(proxy, timeout_secs, ep);
         }
         let dbg = debug_enabled();
         if dbg {
-            eprintln!("[endpoint] new_at 进入，开始探测端点");
+            eprintln!("[endpoint] new_at entered, probing endpoints");
         }
         let netstat_out = {
             #[cfg(windows)]
@@ -301,11 +301,11 @@ impl PotatoConnection {
         let paths = proxy_variants(proxy);
         if dbg {
             eprintln!(
-                "[endpoint] 候选: {}（路径: {}）",
+                "[endpoint] candidates: {} (paths: {})",
                 eps.join(" -> "),
                 paths
                     .iter()
-                    .map(|p| p.clone().unwrap_or_else(|| "直连".to_string()))
+                    .map(|p| p.clone().unwrap_or_else(|| "direct".to_string()))
                     .collect::<Vec<_>>()
                     .join(" -> ")
             );
@@ -314,10 +314,10 @@ impl PotatoConnection {
         let sel_timeout = timeout_secs.min(12).max(5);
         for path in &paths {
             for ep in &eps {
-                let label = path.clone().unwrap_or_else(|| "直连".to_string());
+                let label = path.clone().unwrap_or_else(|| "direct".to_string());
                 if dbg {
                     eprintln!(
-                        "[endpoint] 尝试 {} via {}（握手超时 {}s）",
+                        "[endpoint] trying {} via {} (handshake timeout {}s)",
                         ep, label, sel_timeout
                     );
                 }
@@ -327,25 +327,25 @@ impl PotatoConnection {
                         return Ok(c);
                     }
                     Err(e) => {
-                        eprintln!("[endpoint] {} via {} 失败: {}", ep, label, e);
+                        eprintln!("[endpoint] {} via {} failed: {}", ep, label, e);
                         errors.push(format!("{} via {}: {}", ep, label, e));
                     }
                 }
             }
-            // 代理路径整轮失败 → 提示并换直连
+            // Entire proxy-path round failed -> log and switch to direct
             if path.is_some() {
-                eprintln!("[endpoint] 代理路径全部失败，自动回退直连重试");
+                eprintln!("[endpoint] all proxy paths failed, falling back to direct and retrying");
             }
         }
         Err(format!(
-            "所有端点和路径均握手失败（{} 端点 × {} 路径）: {}",
+            "handshake failed for every endpoint and path ({} endpoints x {} paths): {}",
             eps.len(),
             paths.len(),
             errors.join(" | ")
         ))
     }
 
-    /// 单端点连接（原 new_at 主体）。
+    /// Connect to a single endpoint (the original new_at body).
     fn new_endpoint(
         proxy: Option<&str>,
         timeout_secs: u64,
@@ -354,11 +354,11 @@ impl PotatoConnection {
         let auth_key = load_or_extract_auth_key()?;
         let key_id = calc_key_id(&auth_key);
         if key_id == 0 {
-            return Err("AuthKey 无效：计算得到的 key_id 为 0".to_string());
+            return Err("invalid AuthKey: computed key_id is 0".to_string());
         }
         if debug_enabled() {
             eprintln!(
-                "[auth] AuthKey cargada, key_id=0x{:016X}",
+                "[auth] AuthKey loaded, key_id=0x{:016X}",
                 key_id
             );
         }
@@ -366,30 +366,30 @@ impl PotatoConnection {
             let trimmed = expect_hex.trim().trim_start_matches("0x").trim_start_matches("0X");
             if !trimmed.is_empty() {
                 let expect = u64::from_str_radix(trimmed, 16)
-                    .map_err(|_| format!("TATOTALK_EXPECT_KEY_ID 格式非法: {}", expect_hex))?;
+                    .map_err(|_| format!("invalid TATOTALK_EXPECT_KEY_ID format: {}", expect_hex))?;
                 if key_id != expect {
-                    return Err(format!("AuthKey ID 0x{:016X} 不匹配预期 0x{:016X}", key_id, expect));
+                    return Err(format!("AuthKey ID 0x{:016X} does not match expected 0x{:016X}", key_id, expect));
                 }
             }
         }
 
         let (h, p) = endpoint
             .rsplit_once(':')
-            .ok_or_else(|| format!("端点格式应为 host:port，收到 '{}'", endpoint))?;
+            .ok_or_else(|| format!("endpoint must be host:port, got '{}'", endpoint))?;
         let port_num: u16 = p
             .parse()
-            .map_err(|_| format!("端口非法: {}", p))?;
+            .map_err(|_| format!("invalid port: {}", p))?;
         let (host_owned, port_v) = (h.to_string(), port_num);
         let host: &str = &host_owned;
         let port = port_v;
         let timeout = Duration::from_secs(timeout_secs);
 
-        // 建立 TCP (直连或 SOCKS5)
+        // Open TCP (direct or SOCKS5)
         let (mut stream, effective_proxy) = connect_stream(host, port, proxy, timeout)?;
         stream.set_read_timeout(Some(timeout)).ok();
         stream.set_write_timeout(Some(timeout)).ok();
 
-        // 构造 Obfuscated2 64 字节头部
+        // Build the 64-byte Obfuscated2 header
         let mut hdr = [0u8; 64];
         loop {
             fill_random(&mut hdr);
@@ -403,7 +403,7 @@ impl PotatoConnection {
         enc_key.copy_from_slice(&hdr[8..40]);
         enc_iv.copy_from_slice(&hdr[40..56]);
 
-        // 权威解密密钥派生：整体反转 hdr[8..56] 的 48 字节
+        // Authoritative decrypt-key derivation: reverse the 48 bytes of hdr[8..56] as a whole
         let mut rev48 = [0u8; 48];
         rev48.copy_from_slice(&hdr[8..56]);
         rev48.reverse();
@@ -415,16 +415,16 @@ impl PotatoConnection {
         let mut enc = crypto::Aes256Ctr::new(&enc_key, &enc_iv);
         let dec = crypto::Aes256Ctr::new(&dec_key, &dec_iv);
 
-        // 加密最后 8 字节并替换，绝不写任何 0xEF 覆写标记
+        // Encrypt the last 8 bytes and replace them; never write a 0xEF overwrite marker
         let mut keystream_hdr = hdr;
         enc.apply(&mut keystream_hdr);
         hdr[56..64].copy_from_slice(&keystream_hdr[56..64]);
 
-        stream.write_all(&hdr).map_err(|e| format!("发送 Obfuscated2 头失败: {}", e))?;
+        stream.write_all(&hdr).map_err(|e| format!("failed to send Obfuscated2 header: {}", e))?;
 
         if debug_enabled() {
             eprintln!(
-                "[obfuscated2] cabecera 64 bytes enviada a {}:{} | key_id=0x{:016X}",
+                "[obfuscated2] 64-byte header sent to {}:{} | key_id=0x{:016X}",
                 host, port, key_id
             );
         }
@@ -450,24 +450,24 @@ impl PotatoConnection {
             pending_updates: Vec::new(),
         };
 
-        // 握手状态机
+        // Handshake state machine
         conn.handshake()?;
 
         Ok(conn)
     }
 
-    /// 复用已有 auth_key 重新建立 TCP + obfuscated2 握手（新 session_id）。
-    /// 全端点发现重连：不同于 `reconnect`（只重试当前 host），这里重新走
-    /// last_good → GUI 实测对端 → 静态候选 的完整 failover（daemon 快照连续失败时用）。
-    /// DC 换 IP / GUI 重新上线都能自动跟上；显式 --endpoint 的连接不走本方法。
+    /// Reuse the existing auth_key and re-establish TCP + obfuscated2 (new session_id).
+    /// Full endpoint rediscovery: unlike `reconnect` (retries only the current host), this walks
+    /// last_good -> GUI-observed peer -> static candidates (used when daemon snapshots fail repeatedly).
+    /// It follows a DC IP change or the GUI coming back online. Connections opened with an explicit --endpoint do not use this method.
     pub fn reconnect_full(&mut self, timeout_secs: u64) -> Result<(), String> {
         let nc = Self::new_at(self.proxy_str.as_deref(), timeout_secs, None)?;
         *self = nc;
         Ok(())
     }
 
-    /// 用途：upload.getFile 静默超时会把该连接的 socket 弄成不可用，
-    /// 连续探测多个 location 变体时必须「一条请求一条新连接」。
+    /// upload.getFile silent timeouts leave this connection's socket unusable,
+    /// so probing several location variants in a row requires one new connection per request.
     pub fn reconnect(&mut self, timeout_secs: u64) -> Result<(), String> {
         let timeout = Duration::from_secs(timeout_secs);
         let (mut stream, effective_proxy) =
@@ -500,11 +500,11 @@ impl PotatoConnection {
         hdr[56..64].copy_from_slice(&keystream_hdr[56..64]);
         stream
             .write_all(&hdr)
-            .map_err(|e| format!("reconnect 发送 Obfuscated2 头失败: {}", e))?;
+            .map_err(|e| format!("reconnect failed to send Obfuscated2 header: {}", e))?;
 
         if debug_enabled() {
             eprintln!(
-                "[reconnect] Obfuscated2 header enviado a {}:{}",
+                "[reconnect] Obfuscated2 header sent to {}:{}",
                 self.host, self.port
             );
         }
@@ -526,7 +526,7 @@ impl PotatoConnection {
     fn handshake(&mut self) -> Result<(), String> {
         if debug_enabled() {
             eprintln!(
-                "[handshake] inicio | salt=0x{:016X} session=0x{:016X} time_offset={}s key_id=0x{:016X}",
+                "[handshake] start | salt=0x{:016X} session=0x{:016X} time_offset={}s key_id=0x{:016X}",
                 self.server_salt, self.session_id, self.time_offset, self.key_id
             );
         }
@@ -540,14 +540,14 @@ impl PotatoConnection {
 
         for attempt in 0..10 {
             if debug_enabled() {
-                eprintln!("[handshake] intento {}/10 → envío ping", attempt + 1);
+                eprintln!("[handshake] attempt {}/10, sending ping", attempt + 1);
             }
             let _mid = self.send_raw(&ping_payload)?;
             let (rmid, body) = match self.recv_raw() {
                 Ok(res) => res,
                 Err(e) => {
                     if debug_enabled() {
-                        eprintln!("[handshake] recv_raw falló en intento {}: {}", attempt + 1, e);
+                        eprintln!("[handshake] recv_raw failed on attempt {}: {}", attempt + 1, e);
                     }
                     last_err = Some(e);
                     continue;
@@ -562,13 +562,13 @@ impl PotatoConnection {
                 last_ctor = Some(ctor);
                 if debug_enabled() {
                     eprintln!(
-                        "[handshake] recibido ctor=0x{:08X} len={} mid={}",
+                        "[handshake] received ctor=0x{:08X} len={} mid={}",
                         ctor, item_body.len(), item_mid
                     );
                 }
                 if ctor == CTOR_PONG {
                     if debug_enabled() {
-                        eprintln!("[handshake] ✅ PONG recibido — handshake OK");
+                        eprintln!("[handshake] PONG received, handshake OK");
                     }
                     return Ok(());
                 }
@@ -579,7 +579,7 @@ impl PotatoConnection {
                     ]);
                     self.server_salt = salt;
                     if debug_enabled() {
-                        eprintln!("[handshake] NEW_SESSION_CREATED, nuevo salt=0x{:016X}", salt);
+                        eprintln!("[handshake] NEW_SESSION_CREATED, new salt=0x{:016X}", salt);
                     }
                     let ack = build_msgs_ack(item_mid);
                     self.send_raw_seq(&ack, Some(0)).ok();
@@ -592,7 +592,7 @@ impl PotatoConnection {
                     ]);
                     self.server_salt = salt;
                     if debug_enabled() {
-                        eprintln!("[handshake] BAD_SERVER_SALT, nuevo salt=0x{:016X}", salt);
+                        eprintln!("[handshake] BAD_SERVER_SALT, new salt=0x{:016X}", salt);
                     }
                     continue;
                 }
@@ -619,7 +619,7 @@ impl PotatoConnection {
         }
 
         Err(format!(
-            "握手未在规定轮数内完成, salt=0x{:016X}, time_offset={}s, last_ctor={}, last_err={}",
+            "handshake did not finish within the attempt limit, salt=0x{:016X}, time_offset={}s, last_ctor={}, last_err={}",
             self.server_salt,
             self.time_offset,
             last_ctor.map(|c| format!("0x{:08X}", c)).unwrap_or_else(|| "none".to_string()),
@@ -631,8 +631,8 @@ impl PotatoConnection {
         self.send_raw_seq(payload, None)
     }
 
-    /// `seq_override = Some(0)` 用于**非内容消息**（msgs_ack 等）：
-    /// MTProto 规范要求非内容消息 seq_no = 0；以前 ack 也走递增奇数，属违规报文。
+    /// `seq_override = Some(0)` is for **non-content messages** (msgs_ack and similar):
+    /// MTProto requires seq_no = 0 for non-content messages; acks used to use an incrementing odd seq_no, which is a protocol violation.
     pub fn send_raw_seq(&mut self, payload: &[u8], seq_override: Option<u32>) -> Result<i64, String> {
         let now_sec = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
         let mid = compute_msg_id(now_sec, self.time_offset, self.msg_id);
@@ -655,14 +655,14 @@ impl PotatoConnection {
         inner.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         inner.extend_from_slice(payload);
 
-        // 填充至 16 字节整数倍且至少 12 字节 (真随机填充，与 Python os.urandom 一致)
+        // Pad to a multiple of 16 bytes and at least 12 bytes (true random padding, matching Python os.urandom)
         let mut pad = 16 - (inner.len() % 16);
         if pad < 12 { pad += 16; }
         let mut pad_bytes = vec![0u8; pad];
         fill_random(&mut pad_bytes);
         inner.extend_from_slice(&pad_bytes);
 
-        // 计算 msg_key = sha256(auth_key[88..120] + inner)[0..16]
+        // Compute msg_key = sha256(auth_key[88..120] + inner)[0..16]
         let mut to_hash = Vec::with_capacity(32 + inner.len());
         to_hash.extend_from_slice(&self.auth_key[88..120]);
         to_hash.extend_from_slice(&inner);
@@ -691,7 +691,7 @@ impl PotatoConnection {
         frame.extend_from_slice(&enc_body);
 
         self.enc.apply(&mut frame);
-        self.stream.write_all(&frame).map_err(|e| format!("发送数据失败: {}", e))?;
+        self.stream.write_all(&frame).map_err(|e| format!("failed to send data: {}", e))?;
 
         if debug_enabled() {
             eprintln!(
@@ -705,25 +705,25 @@ impl PotatoConnection {
 
     pub fn recv_raw(&mut self) -> Result<(i64, Vec<u8>), String> {
         if debug_enabled() {
-            eprintln!("[recv_raw] esperando primer byte del frame...");
+            eprintln!("[recv_raw] waiting for first frame byte...");
         }
         let mut first = [0u8; 1];
         self.stream.read_exact(&mut first).map_err(|e| {
             if debug_enabled() {
                 eprintln!(
-                    "[recv_raw] ERROR leyendo primer byte: {} (kind={:?})",
+                    "[recv_raw] ERROR reading first byte: {} (kind={:?})",
                     e,
                     e.kind()
                 );
             }
-            format!("读取帧长首字节失败: {}", e)
+            format!("failed to read frame-length first byte: {}", e)
         })?;
         let first_raw = first[0];
         self.dec.apply(&mut first);
 
         if debug_enabled() {
             eprintln!(
-                "[recv_raw] primer byte ok: raw=0x{:02X} → len_code=0x{:02X}",
+                "[recv_raw] first byte ok: raw=0x{:02X} -> len_code=0x{:02X}",
                 first_raw, first[0]
             );
         }
@@ -732,9 +732,9 @@ impl PotatoConnection {
             (first[0] as usize) * 4
         } else {
             let mut ext = [0u8; 3];
-            self.stream.read_exact(&mut ext).map_err(|e| format!("读取扩展帧长失败: {}", e))?;
+            self.stream.read_exact(&mut ext).map_err(|e| format!("failed to read extended frame length: {}", e))?;
             if [first_raw, ext[0], ext[1], ext[2]] == [0x6C, 0xFE, 0xFF, 0xFF] {
-                return Err("服务端返回未加密传输错误 -404（请求 TL 格式或会话被拒）".to_string());
+                return Err("server returned unencrypted transport error -404 (request TL format or session rejected)".to_string());
             }
             self.dec.apply(&mut ext);
             let b0 = ext[0] as usize;
@@ -744,7 +744,7 @@ impl PotatoConnection {
         };
 
         if n > 16 * 1024 * 1024 {
-            return Err(format!("帧长异常过大（{} 字节），可能收到未加密错误或连接错位", n));
+            return Err(format!("frame length abnormally large ({} bytes); may be an unencrypted error or a desynchronized connection", n));
         }
 
         if debug_enabled() {
@@ -752,14 +752,14 @@ impl PotatoConnection {
         }
 
         let mut buf = vec![0u8; n];
-        self.stream.read_exact(&mut buf).map_err(|e| format!("读取报文体失败: {}", e))?;
+        self.stream.read_exact(&mut buf).map_err(|e| format!("failed to read message body: {}", e))?;
         self.dec.apply(&mut buf);
 
         if buf.len() < 24 {
-            return Err("报文太短".to_string());
+            return Err("message too short".to_string());
         }
         if (buf.len() - 24) % 16 != 0 {
-            return Err(format!("密文长度非 16 字节对齐（{} 字节），可能收到未加密传输错误", buf.len() - 24));
+            return Err(format!("ciphertext length is not 16-byte aligned ({} bytes); may be an unencrypted transport error", buf.len() - 24));
         }
 
         let mut msg_key = [0u8; 16];
@@ -769,14 +769,14 @@ impl PotatoConnection {
         let plain = crypto::aes_ige_decrypt(&buf[24..], &dk, &div);
 
         if plain.len() < 32 {
-            return Err("解密明文太短".to_string());
+            return Err("decrypted plaintext too short".to_string());
         }
 
         let mid = i64::from_le_bytes([plain[16], plain[17], plain[18], plain[19], plain[20], plain[21], plain[22], plain[23]]);
         let mlen = u32::from_le_bytes([plain[28], plain[29], plain[30], plain[31]]) as usize;
 
         if plain.len() < 32 + mlen {
-            return Err("明文长度不足".to_string());
+            return Err("plaintext length too short".to_string());
         }
 
         if debug_enabled() {
@@ -789,9 +789,9 @@ impl PotatoConnection {
         Ok((mid, plain[32..32 + mlen].to_vec()))
     }
 
-    /// 空闲收包：等最多 timeout_ms，把服务端主动推的 updates 收集到 `pending_updates`。
-    /// 返回 Ok(true)=收到包，Ok(false)=超时（正常空闲）；Err=连接错误。
-    /// 2026-11-19：用于实时状态（对方正在输入 / 正在上传文件），见 types::parse_activities。
+    /// Idle receive: wait up to timeout_ms and collect server-pushed updates into `pending_updates`.
+    /// Returns Ok(true) if a packet arrived, Ok(false) on timeout (normal idle); Err on a connection error.
+    /// 2026-11-19: used for live status (peer is typing / uploading a file); see types::parse_activities.
     pub fn poll_updates(&mut self, timeout_ms: u64) -> Result<bool, String> {
         self.stream
             .set_read_timeout(Some(Duration::from_millis(timeout_ms)))
@@ -827,7 +827,7 @@ impl PotatoConnection {
         Ok(true)
     }
 
-    /// 取走已收集的 updates 包。
+    /// Take the collected updates packets.
     pub fn drain_updates(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.pending_updates)
     }
@@ -847,9 +847,9 @@ impl PotatoConnection {
                     if last_err.is_empty() {
                         last_err = e;
                     }
-                    // 2026-11-19 修：连接被服务端关闭时 read 立刻报错，
-                    // 以前 continue 会以 0 间隔空转烧满 25 秒 CPU。
-                    // 现在连续快速失败 8 次就判定连接已坏，提前退出。
+                    // 2026-11-19 fix: when the server closes the connection, read fails immediately.
+                    // The old continue spun with a 0 interval and burned CPU for the full 25 seconds.
+                    // Now 8 rapid failures in a row mean the connection is dead, so exit early.
                     if recv_errors >= 8 {
                         break;
                     }
@@ -861,12 +861,12 @@ impl PotatoConnection {
             for (item_mid, item_body) in items {
                 if item_body.len() < 4 { continue; }
                 let ctor = u32::from_le_bytes([item_body[0], item_body[1], item_body[2], item_body[3]]);
-                // 2026-11-18 修：以前只对 new_session_created 回 ack，普通 update / pong 之外
-                // 一律不回 → 服务端认为没收到、反复重推（表现为「收到 N 个包」与莫名延迟）。
-                // 规范要求除 msgs_ack / pong 之外都要确认。
-                // 只确认**服务端主动发起**的消息（updates 之类）。
-                // rpc_result 是对本地请求的直接响应，按 MTProto 规范不需要确认；
-                // 而且如果服务端也回 ack，就会形成 ack 互相确认的循环（ack 风暴）。
+                // 2026-11-18 fix: previously only new_session_created was acked; anything other than an ordinary update or pong
+                // got no reply, so the server assumed it was not received and kept resending (seen as "received N packets" and unexplained delay).
+                // The spec requires an ack for everything except msgs_ack / pong.
+                // Ack only messages the **server initiated** (updates and similar).
+                // rpc_result is the direct response to a local request and, per MTProto, does not need an ack;
+                // if the server also sent an ack, the two sides would ack each other forever (ack storm).
                 if ctor != CTOR_MSGS_ACK
                     && ctor != CTOR_PONG
                     && ctor != CTOR_RPC_RESULT
@@ -876,8 +876,8 @@ impl PotatoConnection {
                 {
                     let ack = build_msgs_ack(item_mid);
                     self.send_raw_seq(&ack, Some(0)).ok();
-                    // 2026-11-19：服务端主动推的 updates 以前直接丢弃，现在收集起来
-                    // 供上层解析「正在输入 / 正在上传文件」等实时状态（见 poll_updates）。
+                    // 2026-11-19: server-pushed updates used to be dropped; they are now collected
+                    // so the upper layer can parse live status such as "typing" / "uploading a file" (see poll_updates).
                     self.pending_updates.push(item_body.clone());
                 }
                 if seen_ctors.len() < 20 && !seen_ctors.contains(&ctor) {
@@ -891,7 +891,7 @@ impl PotatoConnection {
                     if req_mid == sent_mid {
                         let inner = &item_body[12..];
 
-                        // ① 先处理 gzip 压缩包装
+                        // 1. Unwrap gzip packing first
                         let payload: Vec<u8> = if inner.len() >= 4 {
                             let ic = u32::from_le_bytes([inner[0], inner[1], inner[2], inner[3]]);
                             if ic == CTOR_GZIP_PACKED || ic == CTOR_GZIP_PACKED_ALT {
@@ -901,7 +901,7 @@ impl PotatoConnection {
                                 let mut decoder = GzDecoder::new(&gz_bytes[..]);
                                 let mut decompressed = Vec::new();
                                 decoder.read_to_end(&mut decompressed)
-                                    .map_err(|e| format!("gzip 解压失败: {}", e))?;
+                                    .map_err(|e| format!("gzip decompress failed: {}", e))?;
                                 decompressed
                             } else {
                                 inner.to_vec()
@@ -910,17 +910,17 @@ impl PotatoConnection {
                             inner.to_vec()
                         };
 
-                        // ② 关键：rpc_result 的载荷本身可能就是 rpc_error#2144CA19。
-                        //    以前这里直接 return Ok(...)，导致 delete 之类把「服务器拒绝」
-                        //    当成「操作成功」向用户汇报（2026-11-13 实测踩到）。
+                        // 2. Critical: the rpc_result payload itself may be rpc_error#2144CA19.
+                        //    This used to return Ok(...) immediately, so delete and similar reported a server rejection
+                        //    to the user as a successful operation (observed on 2026-11-13).
                         if payload.len() >= 8 {
                             let pc = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
                             if pc == CTOR_RPC_ERROR {
                                 let code = i32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                                // 2026-11-19 修：message 是 TL string（带长度前缀），
-                                // 以前直接 lossy 整段，开头多一个长度字节。
+                                // 2026-11-19 fix: message is a TL string (length-prefixed).
+                                // The old code lossy-decoded the whole slice, so the length byte showed up at the start.
                                 let msg = crate::types::rpc_error_message(&payload);
-                                return Err(format!("RPC 错误 {}: {}", code, msg));
+                                return Err(format!("RPC error {}: {}", code, msg));
                             }
                         }
 
@@ -929,7 +929,7 @@ impl PotatoConnection {
                 } else if ctor == CTOR_RPC_ERROR {
                     let code = i32::from_le_bytes([item_body[4], item_body[5], item_body[6], item_body[7]]);
                     let msg = crate::types::rpc_error_message(&item_body);
-                    return Err(format!("RPC 错误 {}: {}", code, msg));
+                    return Err(format!("RPC error {}: {}", code, msg));
                 } else if ctor == CTOR_NEW_SESSION_CREATED && item_body.len() >= 28 {
                     let salt = u64::from_le_bytes([
                         item_body[20], item_body[21], item_body[22], item_body[23],
@@ -942,8 +942,8 @@ impl PotatoConnection {
                         item_body[24], item_body[25], item_body[26], item_body[27],
                     ]);
                     self.server_salt = salt;
-                    // 2026-11-19 修：重发后服务端回的是**新 msg_id** 的 rpc_result，
-                    // 以前 sent_mid 不更新 → 永远匹配不上 → 明明有响应还等满 25 秒超时。
+                    // 2026-11-19 fix: after a resend the server replies with an rpc_result for the **new msg_id**.
+                    // sent_mid used to stay unchanged, so it never matched, and a real response still waited out the full 25s timeout.
                     if let Ok(nm) = self.send_raw(payload) {
                         sent_mid = nm;
                     }
@@ -961,14 +961,14 @@ impl PotatoConnection {
             }
         }
 
-        // 超时时把「到底收到了什么」带出来，避免笼统的"超时"掩盖真相。
+        // On timeout, include what was actually received so a generic "timeout" does not hide the cause.
         let ctors: Vec<String> = seen_ctors.iter().map(|c| format!("0x{:08X}", c)).collect();
         Err(format!(
-            "RPC 响应超时（25s）：收到 {} 个包 [{}]；recv_raw 出错 {} 次，首次错误：{}",
+            "RPC response timed out (25s): received {} packets [{}]; recv_raw failed {} times, first error: {}",
             seen_ctors.len(),
-            if ctors.is_empty() { "无".to_string() } else { ctors.join(", ") },
+            if ctors.is_empty() { "none".to_string() } else { ctors.join(", ") },
             recv_errors,
-            if last_err.is_empty() { "无".to_string() } else { last_err }
+            if last_err.is_empty() { "none".to_string() } else { last_err }
         ))
     }
 }
@@ -1000,28 +1000,53 @@ fn calc_key_id(key: &[u8; 256]) -> u64 {
     u64::from_le_bytes(b)
 }
 
-fn load_or_extract_auth_key() -> Result<[u8; 256], String> {
+fn authkey_candidate_paths() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
     if let Some(dir) = crate::config::data_dir() {
-        let path = dir.join("authkey.bin");
-        if let Ok(bytes) = fs::read(&path) {
+        paths.push(dir.join("authkey.bin"));
+    }
+    // Older debug runs of extract-authkey.py wrote here. Accept that file when
+    // the primary cache is missing so a key saved during diagnosis still loads.
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let lab = std::path::PathBuf::from(local)
+            .join("tatotalk-lab")
+            .join("authkey.bin");
+        if !paths.iter().any(|p| p == &lab) {
+            paths.push(lab);
+        }
+    }
+    paths
+}
+
+fn load_or_extract_auth_key() -> Result<[u8; 256], String> {
+    let paths = authkey_candidate_paths();
+    if paths.is_empty() {
+        return Err("cannot locate the data directory; set the TATOTALK_HOME environment variable and make sure authkey.bin exists.".to_string());
+    }
+    for path in &paths {
+        if let Ok(bytes) = fs::read(path) {
             if bytes.len() == 256 {
                 let mut key = [0u8; 256];
                 key.copy_from_slice(&bytes);
                 return Ok(key);
             }
         }
-        return Err(format!(
-            "未找到缓存的 AuthKey（{} 缺失或长度不为 256 字节）。请先在 Tato Talk / Potato Desktop 客户端登录一次，再运行 python scripts/extract-authkey.py --save 提取密钥。",
-            path.display()
-        ));
     }
-
-    Err("无法定位数据目录，请设置 TATOTALK_HOME 环境变量并确保 authkey.bin 存在。".to_string())
+    let listed = paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "cached AuthKey not found (checked: {}; each file must be exactly 256 bytes). Log in once with the Tato Talk / Potato Desktop client, then run python scripts/extract-authkey.py --save to extract the key.",
+        listed
+    ))
 }
 
 fn connect_stream(host: &str, port: u16, explicit_proxy: Option<&str>, timeout: Duration) -> Result<(TcpStream, Option<String>), String> {
-    // 要走代理必须显式 `--proxy` 或设 `TATOTALK_PROXY` / `POTATO_PROXY`；
-    // 显式代理握手失败会自动回退直连，直连 DC 是默认路径。
+    // A proxy is used only when `--proxy` is set or `TATOTALK_PROXY` / `POTATO_PROXY` is set;
+    // if an explicit proxy handshake fails, fall back to direct. Direct to the DC is the default path.
     let proxy = if let Some(p) = explicit_proxy {
         if p.eq_ignore_ascii_case("none") || p.eq_ignore_ascii_case("direct") {
             None
@@ -1036,29 +1061,29 @@ fn connect_stream(host: &str, port: u16, explicit_proxy: Option<&str>, timeout: 
     };
 
     if let Some(ref p_str) = proxy {
-        // 2026-11-19 增强：以前只认 IP:port`--proxy myproxy.local:1080` 直接报
-        // 「非法代理地址」。现在解析失败时回落到 DNS 解析。
+        // 2026-11-19: previously only IP:port was accepted; `--proxy myproxy.local:1080` immediately reported
+        // "invalid proxy address". Parse failures now fall back to DNS resolution.
         let proxy_addr: SocketAddr = match p_str.parse::<SocketAddr>() {
             Ok(a) => a,
             Err(_) => {
                 use std::net::ToSocketAddrs;
                 p_str
                     .to_socket_addrs()
-                    .map_err(|e| format!("代理地址解析失败: {} ({})", p_str, e))?
+                    .map_err(|e| format!("failed to resolve proxy address: {} ({})", p_str, e))?
                     .next()
-                    .ok_or_else(|| format!("代理地址解析不到 IP: {}", p_str))?
+                    .ok_or_else(|| format!("proxy address resolved to no IP: {}", p_str))?
             }
         };
-        let mut s = TcpStream::connect_timeout(&proxy_addr, timeout).map_err(|e| format!("连接代理失败: {}", e))?;
+        let mut s = TcpStream::connect_timeout(&proxy_addr, timeout).map_err(|e| format!("failed to connect to proxy: {}", e))?;
         s.set_read_timeout(Some(timeout)).ok();
         s.set_write_timeout(Some(timeout)).ok();
 
-        // SOCKS5 握手 (No Auth)
-        s.write_all(b"\x05\x01\x00").map_err(|e| format!("SOCKS5 greeting 失败: {}", e))?;
+        // SOCKS5 handshake (no auth)
+        s.write_all(b"\x05\x01\x00").map_err(|e| format!("SOCKS5 greeting failed: {}", e))?;
         let mut resp = [0u8; 2];
-        s.read_exact(&mut resp).map_err(|e| format!("读取 SOCKS5 greeting 失败: {}", e))?;
+        s.read_exact(&mut resp).map_err(|e| format!("failed to read SOCKS5 greeting: {}", e))?;
         if resp != [0x05, 0x00] {
-            return Err("SOCKS5 握手被拒绝".to_string());
+            return Err("SOCKS5 handshake rejected".to_string());
         }
 
         // SOCKS5 CONNECT
@@ -1068,15 +1093,15 @@ fn connect_stream(host: &str, port: u16, explicit_proxy: Option<&str>, timeout: 
         req.push(host_bytes.len() as u8);
         req.extend_from_slice(host_bytes);
         req.extend_from_slice(&port.to_be_bytes());
-        s.write_all(&req).map_err(|e| format!("SOCKS5 connect 失败: {}", e))?;
+        s.write_all(&req).map_err(|e| format!("SOCKS5 connect failed: {}", e))?;
 
         let mut rep = [0u8; 4];
-        s.read_exact(&mut rep).map_err(|e| format!("读取 SOCKS5 connect 响应失败: {}", e))?;
+        s.read_exact(&mut rep).map_err(|e| format!("failed to read SOCKS5 connect response: {}", e))?;
         if rep[1] != 0 {
-            return Err(format!("SOCKS5 CONNECT 失败，错误码 {}", rep[1]));
+            return Err(format!("SOCKS5 CONNECT failed, error code {}", rep[1]));
         }
 
-        // 吃掉绑定地址
+        // Consume the bound address
         match rep[3] {
             1 => { let mut buf = [0u8; 6]; s.read_exact(&mut buf).ok(); }
             4 => { let mut buf = [0u8; 18]; s.read_exact(&mut buf).ok(); }
@@ -1091,7 +1116,7 @@ fn connect_stream(host: &str, port: u16, explicit_proxy: Option<&str>, timeout: 
 
         if debug_enabled() {
             eprintln!(
-                "[connect] TCP OK vía proxy {} → {}:{}",
+                "[connect] TCP OK via proxy {} -> {}:{}",
                 p_str, host, port
             );
         }
@@ -1099,12 +1124,12 @@ fn connect_stream(host: &str, port: u16, explicit_proxy: Option<&str>, timeout: 
         Ok((s, proxy))
     } else {
         let target = format!("{}:{}", host, port);
-        let s = TcpStream::connect_timeout(&target.parse().map_err(|e| format!("地址解析失败: {}", e))?, timeout)
-            .map_err(|e| format!("直连失败: {}", e))?;
+        let s = TcpStream::connect_timeout(&target.parse().map_err(|e| format!("failed to resolve address: {}", e))?, timeout)
+            .map_err(|e| format!("direct connect failed: {}", e))?;
 
         if debug_enabled() {
             eprintln!(
-                "[connect] TCP OK → {}:{} (directo)",
+                "[connect] TCP OK -> {}:{} (direct)",
                 host, port
             );
         }

@@ -1,11 +1,11 @@
-//! daemon 本机单连接复用 RPC（127.0.0.1 随机端口 + 随机 token）。
+//! Local single-connection RPC reuse for the daemon (127.0.0.1, random port + random token).
 //!
-//! 解决痛点：
-//! - 多进程同时使用同一份 `authkey.bin` 新开 MTProto 连接会频繁触发服务端互踢，
-//!   且每次冷启动重做端点探测与握手需 3~5 秒。
-//! - `daemon` 启动时在 `127.0.0.1:0` 开本地服务并写入 `<data_dir>/daemon-rpc.json`；
-//!   短命令优先通过本机 RPC 复用 `daemon` 的常驻连接（<100ms、零互踢），
-//!   `daemon` 不可达时自动无感回落直连。
+//! Problems this solves:
+//! - Several processes opening new MTProto connections with the same `authkey.bin` often get kicked by the server,
+//!   and every cold start repeats endpoint discovery and the handshake (3-5 seconds).
+//! - On startup `daemon` listens on `127.0.0.1:0` and writes `<data_dir>/daemon-rpc.json`;
+//!   short commands prefer local RPC and reuse the daemon's long-lived connection (<100ms, no kicks),
+//!   and fall back to a direct connection automatically when `daemon` is unreachable.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -38,7 +38,7 @@ fn gen_token() -> String {
     format!("{:032x}", mixed)
 }
 
-/// 在 daemon 内启动本地 127.0.0.1 RPC 监听线程，返回请求队列接收端。
+/// Start the local 127.0.0.1 RPC listener thread inside the daemon and return the request-queue receiver.
 pub fn start_server() -> Option<Receiver<PendingRpc>> {
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let port = listener.local_addr().ok()?.port();

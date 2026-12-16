@@ -1,11 +1,11 @@
-// 完整的 Potato CLI 业务子命令实现
+// Potato CLI command implementations
 
 
 use crate::types;
 
-/// 消息的完整可读文本：正文 + 媒体占位符。
-/// 纯文本消息原样返回；图片/文件消息返回 "[图片]" 这样的占位，
-/// 避免 AI 把「有图无字」误判成「空消息」。
+/// Full readable message text: body plus a media placeholder.
+/// Plain text is returned as-is; photo/file messages return a placeholder such as "[photo]",
+/// so a photo with no caption is not mistaken for an empty message.
 pub fn display_text(m: &types::MessageItem) -> String {
     let body = m.text.trim();
     if m.media.is_empty() {
@@ -17,7 +17,7 @@ pub fn display_text(m: &types::MessageItem) -> String {
     format!("{} {}", body, m.media)
 }
 
-/// JSON 字符串转义（含控制字符）
+/// JSON-escape a string (including control characters).
 pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
@@ -36,20 +36,20 @@ pub fn json_escape(s: &str) -> String {
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
-/// 全局时区偏移（秒）。默认 +8 小时，可通过 `--tz` 改。
-/// 以前硬编码 `+8 * 3600`，用户不在东八区就全错。
+/// Global timezone offset in seconds. Default is +8 hours; override with `--tz`.
+/// This used to be hardcoded as `+8 * 3600`, which was wrong outside UTC+8.
 pub static TZ_OFFSET_SECS: AtomicI32 = AtomicI32::new(8 * 3600);
 
-/// 解析 `--tz +08:00` / `--tz -05:00` / `--tz 0` 之类的形式，返回偏移秒数。
+/// Parse forms such as `--tz +08:00` / `--tz -05:00` / `--tz 0` and return the offset in seconds.
 pub fn parse_tz(spec: &str) -> Result<i32, String> {
     let s = spec.trim();
     if s.is_empty() {
-        return Err("时区不能为空".to_string());
+        return Err("timezone must not be empty".to_string());
     }
-    // 2026-11-18 修：Rust 里 "+0800" 能被 parse::<i32>() 解析成 **800**，
-    // 所以「纯数字 → 当小时」这条早于符号剥离的分支会先把 "+0800" 吃掉，
-    // 结果报「时区小时超出范围: 800」。
-    // 现在：先剥离符号，再判断「剩下的部分是不是纯小时」。
+    // 2026-11-18: in Rust "+0800" parses as i32 **800**,
+    // so a "bare number means hours" branch that ran before sign stripping consumed "+0800"
+    // and reported "timezone hours out of range: 800".
+    // Now strip the sign first, then decide whether the remainder is bare hours.
     let (sign, rest) = if let Some(r) = s.strip_prefix('+') {
         (1, r)
     } else if let Some(r) = s.strip_prefix('-') {
@@ -57,33 +57,33 @@ pub fn parse_tz(spec: &str) -> Result<i32, String> {
     } else {
         (1, s)
     };
-    // 4 位纯数字（"0800"）→ HHMM 格式，必须**先于**「纯数字当小时」判定，
-    // 否则 "+0800" 会被当成 800 小时。
+    // Four digits ("0800") means HHMM and must be checked **before** "bare number is hours",
+    // otherwise "+0800" is treated as 800 hours.
     if rest.len() == 4 && rest.chars().all(|c| c.is_ascii_digit()) {
-        let h: i32 = rest[0..2].parse().map_err(|_| format!("时区小时非法: {}", &rest[0..2]))?;
-        let m: i32 = rest[2..4].parse().map_err(|_| format!("时区分钟非法: {}", &rest[2..4]))?;
+        let h: i32 = rest[0..2].parse().map_err(|_| format!("invalid timezone hour: {}", &rest[0..2]))?;
+        let m: i32 = rest[2..4].parse().map_err(|_| format!("invalid timezone minute: {}", &rest[2..4]))?;
         if h > 14 || m > 59 {
-            return Err(format!("时区超出范围: {}", spec));
+            return Err(format!("timezone out of range: {}", spec));
         }
         return Ok(sign * (h * 3600 + m * 60));
     }
-    // 其余情况：纯数字 → 直接当小时（8 / -8）
+    // Otherwise a bare number is hours (8 / -8)
     if let Ok(h) = rest.parse::<i32>() {
         if !(-14..=14).contains(&h) {
-            return Err(format!("时区小时超出范围: {}", h));
+            return Err(format!("timezone hours out of range: {}", h));
         }
         return Ok(sign * h * 3600);
     }
-    // 2026-11-18：支持 "+0800"（无冒号）—— 以前报「小时超出范围: 800」
+    // 2026-11-18: accept "+0800" (no colon) — previously reported "hours out of range: 800"
     let (hh, mm) = match rest.split_once(':') {
         Some((a, b)) => (a, b),
         None if rest.len() == 4 => (&rest[0..2], &rest[2..4]),
         None => (rest, "0"),
     };
-    let h: i32 = hh.parse().map_err(|_| format!("时区小时非法: {}", hh))?;
-    let m: i32 = mm.parse().map_err(|_| format!("时区分钟非法: {}", mm))?;
+    let h: i32 = hh.parse().map_err(|_| format!("invalid timezone hour: {}", hh))?;
+    let m: i32 = mm.parse().map_err(|_| format!("invalid timezone minute: {}", mm))?;
     if h > 14 || m > 59 {
-        return Err(format!("时区超出范围: {}", spec));
+        return Err(format!("timezone out of range: {}", spec));
     }
     Ok(sign * (h * 3600 + m * 60))
 }
@@ -100,7 +100,7 @@ pub fn format_ts_tz(unix: u32, offset_secs: i32) -> String {
     let mins = (rem % 3600) / 60;
     let secs = rem % 60;
 
-    // 从 1970 计算年月日
+    // Compute year, month, and day from 1970
     let mut year = 1970u64;
     let mut d = days;
     loop {
@@ -129,11 +129,11 @@ pub fn format_ts_tz(unix: u32, offset_secs: i32) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 实体名字映射：把 messages 容器里的 users/chats 实体变成 (ptype, id) -> 名字
+// Entity name map: turn users/chats in a messages container into (ptype, id) -> name
 // ---------------------------------------------------------------------------
 pub type NameMap = std::collections::HashMap<(&'static str, u32), String>;
 
-/// 从一段 messages 容器响应里建名字表。
+/// Build a name map from a messages container response.
 pub fn name_map_from_container(raw: &[u8]) -> NameMap {
     let entities = types::parse_container_entities(raw);
     entities
@@ -142,12 +142,12 @@ pub fn name_map_from_container(raw: &[u8]) -> NameMap {
         .collect()
 }
 
-/// 查名字，查不到返回 None。显示时用 `human_from_id` 兜底成纯数字。
+/// Look up a name, or None if it is missing. Display falls back to the bare id via `human_from_id`.
 pub fn name_of<'a>(map: &'a NameMap, ptype: &str, id: u32) -> Option<&'a str> {
     map.get(&(ptype_key(ptype), id)).map(|s| s.as_str())
 }
 
-/// ptype 在不同响应里可能是 "user"/"chat"/"channel"，统一成 &str 键。
+/// ptype may be "user"/"chat"/"channel" across responses; normalize it to a &str key.
 pub fn ptype_key(ptype: &str) -> &'static str {
     match ptype {
         "user" => "user",
@@ -157,7 +157,7 @@ pub fn ptype_key(ptype: &str) -> &'static str {
     }
 }
 
-/// 发送者显示串：有名字给 `名字(id)`，没有给 `id`。
+/// Sender display: `name(id)` when the name is known, otherwise `id`.
 pub fn human_from_id(map: &NameMap, from_id: u32) -> String {
     if from_id == 0 {
         return "-".to_string();
@@ -168,29 +168,29 @@ pub fn human_from_id(map: &NameMap, from_id: u32) -> String {
     }
 }
 
-/// 回复关系显示串：有回复给 ` 回复#N`，没有给空串。
+/// Reply display: ` reply#N` when this message replies to another, otherwise empty.
 pub fn reply_disp(m: &types::MessageItem) -> String {
     match m.reply_to {
-        Some(v) => format!(" 回复#{}", v),
+        Some(v) => format!(" reply#{}", v),
         None => String::new(),
     }
 }
 
-/// 回复关系的 JSON 值：数字串或 null。
+/// Reply JSON value: a numeric string, or null.
 pub fn reply_json(m: &types::MessageItem) -> String {
     m.reply_to.map(|v| v.to_string()).unwrap_or_else(|| "null".to_string())
 }
 
-/// 转发来源显示串：有转发给 ` 转发自<id>`，没有给空串。
+/// Forward display: ` fwd from <id>` when the message is forwarded, otherwise empty.
 pub fn fwd_disp(m: &types::MessageItem) -> String {
     if m.fwd_from == 0 {
         String::new()
     } else {
-        format!(" 转发自{}", m.fwd_from)
+        format!(" fwd from {}", m.fwd_from)
     }
 }
 
-/// 转发来源的 JSON 值：数字或 null。
+/// Forward JSON value: a number, or null.
 pub fn fwd_json(m: &types::MessageItem) -> String {
     if m.fwd_from == 0 {
         "null".to_string()
@@ -201,9 +201,9 @@ pub fn fwd_json(m: &types::MessageItem) -> String {
 
 
 // ---------------------------------------------------------------------------
-// 日期过滤：--since "2026-11-18" / "2026-11-18 15:30" / --days N
+// Date filter: --since "2026-11-18" / "2026-11-18 15:30" / --days N
 // ---------------------------------------------------------------------------
-/// Howard Hinnant 的 days_from_civil：公历日期 → 1970-01-01 起的天数。
+/// Howard Hinnant's days_from_civil: civil date to days since 1970-01-01.
 pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -214,8 +214,8 @@ pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
-/// 解析 "YYYY-MM-DD[ HH:MM[:SS]]"，按当前 --tz 时区换算成 unix 秒。
-/// 缺省 HH:MM:SS 补 00:00:00。返回 (unix, 描述串)。
+/// Parse "YYYY-MM-DD[ HH:MM[:SS]]" into unix seconds in the current --tz.
+/// A missing HH:MM:SS is filled in as 00:00:00. Returns unix seconds.
 pub fn parse_datetime(spec: &str) -> Result<u32, String> {
     let s = spec.trim();
     let (date_part, time_part) = match s.split_once(' ') {
@@ -224,21 +224,21 @@ pub fn parse_datetime(spec: &str) -> Result<u32, String> {
     };
     let dparts: Vec<&str> = date_part.split('-').collect();
     if dparts.len() != 3 {
-        return Err(format!("日期格式应为 YYYY-MM-DD: {}", spec));
+        return Err(format!("date must be YYYY-MM-DD: {}", spec));
     }
-    let y: i64 = dparts[0].parse().map_err(|_| format!("年非法: {}", dparts[0]))?;
-    let m: i64 = dparts[1].parse().map_err(|_| format!("月非法: {}", dparts[1]))?;
-    let d: i64 = dparts[2].parse().map_err(|_| format!("日非法: {}", dparts[2]))?;
+    let y: i64 = dparts[0].parse().map_err(|_| format!("invalid year: {}", dparts[0]))?;
+    let m: i64 = dparts[1].parse().map_err(|_| format!("invalid month: {}", dparts[1]))?;
+    let d: i64 = dparts[2].parse().map_err(|_| format!("invalid day: {}", dparts[2]))?;
     if !(1..=12).contains(&m) {
-        return Err(format!("日期超出范围: {}", spec));
+        return Err(format!("date out of range: {}", spec));
     }
-    // 2026-11-19 修：以前只查 1..=31，"2026-02-31" 会静默滚进 3 月。
-    // 现在按当月实际天数校验（含闰年）。
+    // 2026-11-19: previously only 1..=31 was checked, so "2026-02-31" silently rolled into March.
+    // Now validate against the real length of that month, including leap years.
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
     let dim = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
     if !(1..=dim[(m - 1) as usize]).contains(&d) {
         return Err(format!(
-            "日期超出范围: {}（{} 月只有 {} 天）",
+            "date out of range: {} (month {} has only {} days)",
             spec, m, dim[(m - 1) as usize]
         ));
     }
@@ -247,15 +247,15 @@ pub fn parse_datetime(spec: &str) -> Result<u32, String> {
     } else {
         let t: Vec<&str> = time_part.split(':').collect();
         if t.len() < 2 || t.len() > 3 {
-            return Err(format!("时间格式应为 HH:MM[:SS]: {}", spec));
+            return Err(format!("time must be HH:MM[:SS]: {}", spec));
         }
-        let h: i64 = t[0].parse().map_err(|_| format!("时非法: {}", t[0]))?;
-        let mi: i64 = t[1].parse().map_err(|_| format!("分非法: {}", t[1]))?;
+        let h: i64 = t[0].parse().map_err(|_| format!("invalid hour: {}", t[0]))?;
+        let mi: i64 = t[1].parse().map_err(|_| format!("invalid minute: {}", t[1]))?;
         let sec: i64 = if t.len() == 3 {
-            t[2].parse().map_err(|_| format!("秒非法: {}", t[2]))?
+            t[2].parse().map_err(|_| format!("invalid second: {}", t[2]))?
         } else { 0 };
         if h > 23 || mi > 59 || sec > 59 {
-            return Err(format!("时间超出范围: {}", spec));
+            return Err(format!("time out of range: {}", spec));
         }
         (h, mi, sec)
     };
@@ -263,7 +263,7 @@ pub fn parse_datetime(spec: &str) -> Result<u32, String> {
     let tz = TZ_OFFSET_SECS.load(Ordering::Relaxed) as i64;
     let unix = days * 86400 + hh * 3600 + mm * 60 + ss - tz;
     if unix < 0 {
-        return Err(format!("时间早于 1970: {}", spec));
+        return Err(format!("time is before 1970: {}", spec));
     }
     Ok(unix as u32)
 }

@@ -9,16 +9,16 @@ use crate::types;
 use super::*;
 
 // ---------------------------------------------------------------------------
-// 7y. save —— 把会话里的媒体按消息日期保存到 <base>/<MMDD>/
+// 7y. save — save chat media under <base>/<MMDD>/ by message date
 // ---------------------------------------------------------------------------
-/// 默认落盘目录可通过 `TATOTALK_DOWNLOAD_DIR` 覆盖（未设时默认 `./downloads/<MMDD>/`）。
-/// 用法：
-///   save --peer <名> --id 822                单条
-///   save --peer <名> --limit 20              最近 20 条里的所有媒体
-///   save --peer <名> --limit 50 --since 2026-11-18
+/// Override the default directory with `TATOTALK_DOWNLOAD_DIR` (default `./downloads/<MMDD>/`).
+/// Usage:
+///   save --peer <name> --id 822              one message
+///   save --peer <name> --limit 20            every media item in the latest 20
+///   save --peer <name> --limit 50 --since 2026-11-18
 
-/// 在 media 字节里扫描 `documentAttributeFilename#15590068`，读出随后的 TL string。
-/// （document 的 thumb 结构不固定，无法顺序解析到 attributes，所以用扫描。）
+/// Scan media bytes for `documentAttributeFilename#15590068` and read the following TL string.
+/// (A document's thumb layout is not fixed, so attributes cannot be reached by sequential parse; scan instead.)
 pub(super) fn find_document_filename(media: &[u8]) -> Option<String> {
     let pat = [0x68u8, 0x00, 0x59, 0x15]; // 0x15590068 little-endian
     let mut i = 0usize;
@@ -47,7 +47,7 @@ pub(super) fn find_document_filename(media: &[u8]) -> Option<String> {
     None
 }
 
-/// Windows 文件名净化（非法字符替换成 `-`）。
+/// Sanitize a Windows filename (illegal characters become `-`).
 fn sanitize_filename(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -59,8 +59,8 @@ fn sanitize_filename(s: &str) -> String {
         .to_string()
 }
 
-/// 同名文件已存在时追加 `-2` / `-3`…（批量 save 用，避免互相覆盖）。
-/// 2026-11-19 修：以前 dir 为空时拼出 `/name-2.ext`（根目录），裸文件名会跑丢。
+/// If the name already exists, append `-2` / `-3`… (batch save, so files do not overwrite each other).
+/// 2026-11-19: an empty dir used to produce `/name-2.ext` (filesystem root), so a bare filename was lost.
 pub(super) fn unique_path(path: &str) -> String {
     if !std::path::Path::new(path).exists() {
         return path.to_string();
@@ -71,7 +71,7 @@ pub(super) fn unique_path(path: &str) -> String {
     let dir = p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
     for n in 2..1000 {
         let cand = if dir.is_empty() {
-            // 裸文件名（无目录前缀）
+            // bare filename (no directory prefix)
             if ext.is_empty() {
                 format!("{}-{}", stem, n)
             } else {
@@ -89,7 +89,7 @@ pub(super) fn unique_path(path: &str) -> String {
     path.to_string()
 }
 
-/// 按字节魔数判断图片/文件扩展名（photo 用；photoSize.type 不含格式信息）。
+/// Guess an image/file extension from magic bytes (photos; photoSize.type has no format info).
 pub(super) fn ext_from_magic(b: &[u8]) -> Option<&'static str> {
     if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some("jpg")
@@ -110,10 +110,10 @@ pub(super) fn ext_from_magic(b: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// 把 `--out` 解析成最终落点：
-///   · 空 / 以分隔符结尾 / 已存在的目录 → `<default_download_dir>/<MMDD>/<原名或 peer_id.ext>`
-///   · 显式文件路径 → 原样（无扩展名自动补）
-/// `MMDD` 按保存当天生成。
+/// Resolve `--out` to the final path:
+///   - empty / ends with a separator / existing directory → `<default_download_dir>/<MMDD>/<original name or peer_id.ext>`
+///   - explicit file path → used as-is (extension added when missing)
+/// `MMDD` is the day the file is saved.
 pub(super) fn resolve_out_path(out_path: &str, spec: &str, msg_id: i32, loc: &MediaLoc) -> String {
     let trimmed = out_path.trim();
     let dir_like = trimmed.is_empty()
@@ -146,7 +146,7 @@ pub(super) fn resolve_out_path(out_path: &str, spec: &str, msg_id: i32, loc: &Me
 }
 
 
-/// 把 unix 时间戳按本地时区格式化成 MMDD（用于落盘目录）。
+/// Format a unix timestamp as MMDD in the local timezone (download directory).
 fn mdy_folder(date_unix: u32) -> String {
     let secs = date_unix as i64 + TZ_OFFSET_SECS.load(std::sync::atomic::Ordering::Relaxed) as i64;
     let s = secs.max(0) as u64;
@@ -178,7 +178,7 @@ pub fn cmd_save(
 ) -> Result<(), String> {
     let (spec, access_hash) = resolve_or_name(conn, peer_arg)?;
 
-    // --id 模式要往前翻够远才能命中老消息，窗口至少 100
+    // --id mode must page back far enough to hit old messages; window is at least 100.
     let fetch_n = if ids.is_empty() { limit.max(1) } else { limit.max(100) };
     let mut w = TLWriter::new();
     w.ctor(schema::find_ctor("messages.getHistory").unwrap());
@@ -188,8 +188,9 @@ pub fn cmd_save(
     let raw = conn.invoke(&w.build())?;
     let msgs = types::parse_messages_container(&raw).map_err(|e| e.to_string())?;
 
-    // 2026-11-19 改：todo 改为持有所有权（clone），--id 不在最近窗口里时
-    // 按 id 精确定位（offset_id = id+1、limit = 1），不再「最近 N 条没有就跳过」。
+    // 2026-11-19: todo now owns its items (clone). If --id is outside the recent
+    // window, look it up exactly (offset_id = id+1, limit = 1) instead of
+    // skipping it because it was not in the latest N.
     let mut todo: Vec<types::MessageItem> = Vec::new();
     if ids.is_empty() {
         for m in &msgs {
@@ -214,14 +215,14 @@ pub fn cmd_save(
             {
                 Ok(pm) => match pm.into_iter().find(|m| m.real_id == *id as u32) {
                     Some(m) => todo.push(m),
-                    None => eprintln!("跳过 #{}：会话里不存在这条消息", id),
+                    None => eprintln!("skip #{}: message is not in this chat", id),
                 },
-                Err(e) => eprintln!("跳过 #{}：定位失败（{}）", id, e),
+                Err(e) => eprintln!("skip #{}: lookup failed ({})", id, e),
             }
         }
     }
     if todo.is_empty() {
-        return Err("没有可保存的媒体消息".to_string());
+        return Err("no media messages to save".to_string());
     }
 
     let mut saved = 0usize;
@@ -232,7 +233,7 @@ pub fn cmd_save(
         let media_bytes = match types::find_message_media(&raw, m.real_id) {
             Ok(Some(b)) => b,
             _ => {
-                eprintln!("跳过 #{}：取不到 media 字节", m.real_id);
+                eprintln!("skip #{}: no media bytes", m.real_id);
                 failed += 1;
                 continue;
             }
@@ -240,7 +241,7 @@ pub fn cmd_save(
         let loc = match extract_media_location(&media_bytes) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("跳过 #{}：{}", m.real_id, e);
+                eprintln!("skip #{}: {}", m.real_id, e);
                 failed += 1;
                 continue;
             }
@@ -254,7 +255,7 @@ pub fn cmd_save(
                 .unwrap_or(m.date_unix)
         };
         let dir = format!("{}/{}", base_dir.trim_end_matches(['/', '\\']), mdy_folder(day_src));
-        fs::create_dir_all(&dir).map_err(|e| format!("创建目录 {} 失败: {}", dir, e))?;
+        fs::create_dir_all(&dir).map_err(|e| format!("failed to create directory {}: {}", dir, e))?;
         let fname = loc
             .filename
             .as_ref()
@@ -267,12 +268,12 @@ pub fn cmd_save(
         let (written, path) = match download_to_file(conn, &loc, &path, &format!("#{}", m.real_id)) {
             Ok(n) => n,
             Err(e) => {
-                eprintln!("失败 #{}：{}", m.real_id, e);
+                eprintln!("failed #{}: {}", m.real_id, e);
                 failed += 1;
                 continue;
             }
         };
-        println!("✓ #{} {} → {} ({} 字节)", m.real_id, loc.desc, path, written);
+        println!("✓ #{} {} → {} ({} bytes)", m.real_id, loc.desc, path, written);
         results.push((m.real_id, path, written as usize));
         saved += 1;
     }
@@ -285,10 +286,10 @@ pub fn cmd_save(
         }
         println!("]}}");
     } else {
-        println!("\n完成：保存 {} 个，失败 {} 个（目录 {}/<MMDD>/）", saved, failed, base_dir);
+        println!("\ndone: saved {}, failed {} (directory {}/<MMDD>/)", saved, failed, base_dir);
     }
     if saved == 0 {
-        return Err("一个都没保存下来".to_string());
+        return Err("nothing was saved".to_string());
     }
     Ok(())
 }

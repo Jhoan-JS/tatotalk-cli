@@ -10,10 +10,10 @@ use crate::types;
 use super::*;
 
 // ---------------------------------------------------------------------------
-// 10h. revoke —— 防撤回/编辑对照（本地日志 vs 服务器现状，设计见 docs/06-msglog-antirevoke.md）
+// 10h. revoke — anti-revoke / edit comparison (local log vs server state; see docs/06-msglog-antirevoke.md)
 // ---------------------------------------------------------------------------
 
-/// 会话快照（dialogs + access_hash 表 + 名字表）—— revoke --all / daemon 巡检 / watch --all 共用。
+/// Dialog snapshot (dialogs + access_hash map + name map). Shared by revoke --all, the daemon sweep, and watch --all.
 pub fn dialog_snapshot(
     conn: &mut PotatoConnection,
 ) -> Result<
@@ -35,7 +35,7 @@ pub fn dialog_snapshot(
     Ok((items, ah, nm))
 }
 
-/// 有本地日志的会话列表（只有见过消息的会话才可能判定撤回/编辑）。
+/// Chats that have a local log (only chats that have been seen can be judged for revoke/edit).
 pub fn logged_peers() -> Vec<String> {
     let dir = match msglog_dir() {
         Some(d) => d,
@@ -56,7 +56,7 @@ pub fn logged_peers() -> Vec<String> {
     out
 }
 
-/// 撤回/编辑事件（daemon 巡检写入，events 命令读取）。
+/// Revoke/edit event (written by the daemon sweep, read by the events command).
 #[derive(Debug, Clone)]
 pub struct RevokeEvent {
     pub ts: String,
@@ -69,12 +69,12 @@ pub struct RevokeEvent {
     pub new_text: String,
 }
 
-/// 事件文件路径：<data_dir>/events.jsonl
+/// Event file path: <data_dir>/events.jsonl
 pub fn events_path() -> Option<std::path::PathBuf> {
     crate::config::data_dir().map(|p| p.join("events.jsonl"))
 }
 
-/// 读全部事件（最新在后）。
+/// Read every event (newest last).
 pub fn read_events() -> Vec<RevokeEvent> {
     let path = match events_path() {
         Some(p) => p,
@@ -133,11 +133,11 @@ pub fn read_events() -> Vec<RevokeEvent> {
     out
 }
 
-/// 追加一条事件（append-only）。
+/// Append one event (append-only).
 pub fn append_event(ev: &RevokeEvent) -> Result<(), String> {
-    let path = events_path().ok_or("无法定位数据目录（请设置 TATOTALK_HOME）")?;
+    let path = events_path().ok_or("cannot locate data directory (set TATOTALK_HOME)")?;
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("创建目录失败: {}", e))?;
+        fs::create_dir_all(dir).map_err(|e| format!("failed to create directory: {}", e))?;
     }
     let line = format!(
         "{{\"ts\":\"{}\",\"event\":\"{}\",\"peer\":\"{}\",\"chat\":\"{}\",\"real_id\":{},\"from_id\":{},\"text\":\"{}\",\"new_text\":\"{}\"}}\n",
@@ -155,12 +155,12 @@ pub fn append_event(ev: &RevokeEvent) -> Result<(), String> {
         .create(true)
         .append(true)
         .open(&path)
-        .map_err(|e| format!("打开事件文件失败: {}", e))?;
+        .map_err(|e| format!("failed to open event file: {}", e))?;
     f.write_all(line.as_bytes())
-        .map_err(|e| format!("写事件失败: {}", e))
+        .map_err(|e| format!("failed to write event: {}", e))
 }
 
-/// 关注用户发言实时流条目（daemon 采集时按 `--watch-ids` 追加，供本地脚本秒读）。
+/// Live feed entry for watched users (appended by the daemon for `--watch-ids`, so a local script can read it immediately).
 #[derive(Debug, Clone)]
 pub struct FeedEntry {
     pub ts: String,
@@ -179,16 +179,16 @@ pub fn feed_path() -> Option<std::path::PathBuf> {
     crate::config::data_dir().map(|p| p.join(&crate::config::profile().feed_filename))
 }
 
-/// 追加一条关注用户的发言（append-only）。
+/// Append one watched-user message (append-only).
 pub fn append_feed(
     spec: &str,
     chat: &str,
     from_name: &str,
     m: &types::MessageItem,
 ) -> Result<(), String> {
-    let path = feed_path().ok_or("无法定位数据目录（请设置 TATOTALK_HOME）")?;
+    let path = feed_path().ok_or("cannot locate data directory (set TATOTALK_HOME)")?;
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("创建目录失败: {}", e))?;
+        fs::create_dir_all(dir).map_err(|e| format!("failed to create directory: {}", e))?;
     }
     let line = format!(
         "{{\"ts\":\"{}\",\"peer\":\"{}\",\"chat\":\"{}\",\"real_id\":{},\"from_id\":{},\"from_name\":\"{}\",\"date_unix\":{},\"text\":\"{}\",\"media\":\"{}\"}}\n",
@@ -212,12 +212,12 @@ pub fn append_feed(
         .create(true)
         .append(true)
         .open(&path)
-        .map_err(|e| format!("打开 feed 失败: {}", e))?;
+        .map_err(|e| format!("failed to open feed: {}", e))?;
     f.write_all(line.as_bytes())
-        .map_err(|e| format!("写 feed 失败: {}", e))
+        .map_err(|e| format!("failed to write feed: {}", e))
 }
 
-/// 解析一行 feed JSON（容忍 `": "` 空格；字段缺失返回 None）。
+/// Parse one feed JSON line (tolerates a space in `": "`; missing fields return None).
 pub fn parse_feed_line(line: &str) -> Option<FeedEntry> {
     let get = |k: &str| -> Option<String> {
         let pat = format!("\"{}\":", k);
@@ -261,7 +261,7 @@ pub fn parse_feed_line(line: &str) -> Option<FeedEntry> {
     })
 }
 
-/// 读全部关注用户发言（最新在后）。
+/// Read every watched-user message (newest last).
 pub fn read_feed() -> Vec<FeedEntry> {
     let path = match feed_path() {
         Some(p) => p,
@@ -274,7 +274,7 @@ pub fn read_feed() -> Vec<FeedEntry> {
     content.lines().filter_map(parse_feed_line).collect()
 }
 
-/// feed —— 查看 daemon 实时采集的指定发送者发言（本地文件，零网络请求）。
+/// feed — show messages the daemon captured live for the watched senders (local file, no network).
 pub fn cmd_feed(
     last: usize,
     since_ts: Option<u32>,
@@ -302,12 +302,12 @@ pub fn cmd_feed(
                 .join(",")
         );
     } else if evs.is_empty() {
-        println!("实时发言流为空（daemon 未采集到匹配消息，或未设置 --watch-ids）");
+        println!("live feed is empty (daemon captured no matching messages, or --watch-ids is unset)");
     } else {
-        println!("=== 实时发言流 {} 条（daemon 本地采集） ===", evs.len());
+        println!("=== live feed {} (captured locally by daemon) ===", evs.len());
         for e in &evs {
             println!(
-                "[{}] {} 【{}】{}",
+                "[{}] {} <{}>{}",
                 e.real_id,
                 format_ts(e.date_unix),
                 e.chat,
@@ -319,7 +319,7 @@ pub fn cmd_feed(
     Ok(())
 }
 
-/// 解析 "channel_20000001" 形式的 peer spec → (ptype, id)。
+/// Parse a peer spec like "channel_20000001" into (ptype, id).
 pub fn parse_peer_spec(spec: &str) -> Option<(&'static str, u32)> {
     let (ptype, id_s) = spec.split_once('_')?;
     let id: u32 = id_s.parse().ok()?;
@@ -332,8 +332,8 @@ pub fn parse_peer_spec(spec: &str) -> Option<(&'static str, u32)> {
     Some((ptype, id))
 }
 
-/// daemon 巡检：自动发现撤回/编辑并写入 events.jsonl（被动防撤回的最后一环）。
-/// 只扫有本地日志的会话；同一 (peer, real_id, event) 只记一次。
+/// Daemon sweep: detect revokes/edits and append them to events.jsonl (the last step of passive anti-revoke).
+/// Only chats with a local log are scanned. Each (peer, real_id, event) is recorded once.
 pub(super) fn sweep_revoke_events(conn: &mut PotatoConnection, limit: i32) -> Result<usize, String> {
     let peers = logged_peers();
     if peers.is_empty() {
@@ -424,16 +424,17 @@ pub(super) fn sweep_revoke_events(conn: &mut PotatoConnection, limit: i32) -> Re
     Ok(added)
 }
 
-/// revoke --all：跨全部「有本地日志的会话」做撤回/编辑对照。
-/// 只扫有日志的会话（daemon 见过消息的）—— 没日志的会话不可能判出撤回/编辑，
-/// 这样请求量与日志会话数成正比（通常个位数），而不是全部 30+ 会话。
+/// revoke --all: compare revokes/edits across every chat that has a local log.
+/// Only logged chats are scanned (ones the daemon has seen). A chat with no log
+/// cannot be judged, so the request count tracks the logged-chat count (usually
+/// a handful) rather than all 30+ dialogs.
 fn cmd_revoke_all(conn: &mut PotatoConnection, limit: i32, as_json: bool) -> Result<(), String> {
     let peers = logged_peers();
     if peers.is_empty() {
         if as_json {
             println!("{{\"status\":\"empty\",\"peers\":0,\"revoked_count\":0,\"edited_count\":0}}");
         } else {
-            println!("没有本地日志（daemon 还没采集过消息）—— 先跑 `{} daemon`", crate::config::profile().bin_name);
+            println!("no local log (daemon has not captured messages yet) — run `{} daemon` first", crate::config::profile().bin_name);
         }
         return Ok(());
     }
@@ -456,18 +457,18 @@ fn cmd_revoke_all(conn: &mut PotatoConnection, limit: i32, as_json: bool) -> Res
     let mut skipped: Vec<String> = Vec::new();
 
     for spec in &peers {
-        // spec 形如 channel_20000001 / user_10000001 / chat_123
+        // spec looks like channel_20000001 / user_10000001 / chat_123
         let (ptype, id_s) = match spec.split_once('_') {
             Some(v) => v,
             None => {
-                skipped.push(format!("{}: 名字格式异常", spec));
+                skipped.push(format!("{}: malformed name", spec));
                 continue;
             }
         };
         let id: u32 = match id_s.parse() {
             Ok(v) => v,
             Err(_) => {
-                skipped.push(format!("{}: id 解析失败", spec));
+                skipped.push(format!("{}: failed to parse id", spec));
                 continue;
             }
         };
@@ -476,7 +477,7 @@ fn cmd_revoke_all(conn: &mut PotatoConnection, limit: i32, as_json: bool) -> Res
             "chat" => "chat",
             "user" => "user",
             _ => {
-                skipped.push(format!("{}: 未知 peer 类型", spec));
+                skipped.push(format!("{}: unknown peer type", spec));
                 continue;
             }
         };
@@ -484,14 +485,14 @@ fn cmd_revoke_all(conn: &mut PotatoConnection, limit: i32, as_json: bool) -> Res
             Some(v) if v != 0 || ptype == "chat" => v,
             _ if ptype == "chat" => 0,
             _ => {
-                skipped.push(format!("{}: 无 access_hash（会话已不可见）", spec));
+                skipped.push(format!("{}: no access_hash (chat is no longer visible)", spec));
                 continue;
             }
         };
         let mut w = TLWriter::new();
         w.ctor(schema::find_ctor("messages.getHistory").unwrap());
         if write_input_peer(&mut w, spec, a).is_err() {
-            skipped.push(format!("{}: peer 写入失败", spec));
+            skipped.push(format!("{}: failed to write peer", spec));
             continue;
         }
         w.int(0);
@@ -511,7 +512,7 @@ fn cmd_revoke_all(conn: &mut PotatoConnection, limit: i32, as_json: bool) -> Res
         let msgs = match types::parse_messages_container(&raw) {
             Ok(v) => v,
             Err(e) => {
-                skipped.push(format!("{}: 解析失败 {}", spec, e));
+                skipped.push(format!("{}: parse failed {}", spec, e));
                 continue;
             }
         };
@@ -580,34 +581,34 @@ fn cmd_revoke_all(conn: &mut PotatoConnection, limit: i32, as_json: bool) -> Res
         );
     } else {
         println!(
-            "=== 全会话防撤回对照（扫了 {} 个有日志的会话，本次自愈补写 {} 条）===",
+            "=== anti-revoke across chats (scanned {} logged chats, healed {} this run) ===",
             scanned, healed_total
         );
         if revoked.is_empty() && edited.is_empty() {
-            println!("无撤回、无编辑");
+            println!("no revokes, no edits");
         }
         for h in &revoked {
             println!(
-                "  [撤回] {} #{} {} from:{} {}",
+                "  [revoked] {} #{} {} from:{} {}",
                 h.chat, h.real_id, h.date, h.from_id, h.text.replace('\n', " / ")
             );
         }
         for h in &edited {
             println!(
-                "  [编辑] {} #{} {} from:{}",
+                "  [edited] {} #{} {} from:{}",
                 h.chat, h.real_id, h.date, h.from_id
             );
-            println!("     原文: {}", h.text.replace('\n', " / "));
-            println!("     现文: {}", h.new_text.replace('\n', " / "));
+            println!("     original: {}", h.text.replace('\n', " / "));
+            println!("     current: {}", h.new_text.replace('\n', " / "));
         }
         if !skipped.is_empty() {
-            println!("（跳过 {} 个会话：{}）", skipped.len(), skipped.join("; "));
+            println!("(skipped {} chats: {})", skipped.len(), skipped.join("; "));
         }
     }
     Ok(())
 }
 
-/// events —— 查看 daemon 巡检自动发现的撤回/编辑事件。
+/// events — show revoke/edit events the daemon sweep found.
 pub fn cmd_events(peer_filter: Option<&str>, last: usize, as_json: bool) -> Result<(), String> {
     let mut evs = read_events();
     if let Some(p) = peer_filter {
@@ -630,33 +631,33 @@ pub fn cmd_events(peer_filter: Option<&str>, last: usize, as_json: bool) -> Resu
                 .join(",")
         );
     } else if evs.is_empty() {
-        println!("没有撤回/编辑事件（daemon 巡检未发现，或还没跑起来）");
+        println!("no revoke/edit events (daemon sweep found none, or it has not been running)");
     } else {
-        println!("=== 撤回/编辑事件（{} 条）===", evs.len());
+        println!("=== revoke/edit events ({}) ===", evs.len());
         for e in &evs {
-            let kind = if e.event == "revoked" { "撤回" } else { "编辑" };
+            let kind = if e.event == "revoked" { "revoked" } else { "edited" };
             println!(
                 "  [{}] {} {} #{} from:{}",
                 kind, e.ts, e.chat, e.real_id, e.from_id
             );
             println!("     {}", e.text.replace('\n', " / "));
             if e.event == "edited" && !e.new_text.is_empty() {
-                println!("     现文: {}", e.new_text.replace('\n', " / "));
+                println!("     current: {}", e.new_text.replace('\n', " / "));
             }
         }
     }
     Ok(())
 }
 
-/// 窗口对照结果（`revoke` 命令与 daemon 巡检共用同一判定实现）。
+/// Window comparison result (the `revoke` command and the daemon sweep share one implementation).
 pub struct CompareResult<'a> {
     pub revoked: Vec<&'a LogEntry>,
     pub edited: Vec<(&'a LogEntry, &'a types::MessageItem)>,
 }
 
-/// 本地日志 vs 服务器窗口的对照判定（**单一实现**，revoke / daemon 巡检都走这里）。
-/// 只判 `real_id >= window_floor` 的日志条目 —— 窗口外的条目无法区分
-/// 「被撤回」与「自然滚出窗口」，一律不判。
+/// Compare the local log with the server window (**one implementation**; both revoke and the daemon sweep use it).
+/// Only log entries with `real_id >= window_floor` are judged. Outside the window a
+/// revoke cannot be told apart from aging out of the window, so those entries are skipped.
 pub fn compare_window<'a>(
     log: &'a std::collections::HashMap<u32, LogEntry>,
     msgs: &'a [types::MessageItem],
@@ -694,7 +695,7 @@ pub fn cmd_revoke(
     }
     let (spec, access_hash) = resolve_or_name(conn, peer_arg)?;
 
-    // ① 服务器现状（最近 limit 条）
+    // 1. Server state (latest `limit` messages).
     let mut w = TLWriter::new();
     w.ctor(schema::find_ctor("messages.getHistory").unwrap());
     write_input_peer(&mut w, &spec, access_hash)?;
@@ -705,10 +706,10 @@ pub fn cmd_revoke(
     let names = name_map_from_container(&raw);
     let window_floor = msgs.iter().map(|m| m.real_id).min().unwrap_or(0);
 
-    // ② 本地日志（按 real_id 聚合，最后版本生效）
+    // 2. Local log (aggregated by real_id; the latest version wins).
     let log = read_peer_log(&spec)?;
 
-    // ③ 自愈：窗口内有、日志没有 → 补写（下次对照才有基线）
+    // 3. Heal: in the window but missing from the log -> append it (the next compare then has a baseline).
     let mut healed = 0usize;
     for m in &msgs {
         if !log.contains_key(&m.real_id) {
@@ -718,12 +719,12 @@ pub fn cmd_revoke(
         }
     }
 
-    // ④ 对照：走公共判定（revoke 命令与 daemon 巡检同一实现）
+    // 4. Compare via the shared judge (same implementation as the daemon sweep).
     let cmp = compare_window(&log, &msgs, window_floor);
     let revoked = cmp.revoked;
     let edited = cmp.edited;
 
-    // ⑤ 输出
+    // 5. Output.
     if as_json {
         println!(
             "{{\"peer\":\"{}\",\"window_floor\":{},\"log_entries\":{},\"healed\":{},\"revoked_count\":{},\"edited_count\":{},\"revoked\":[{}],\"edited\":[{}]}}",
@@ -752,23 +753,23 @@ pub fn cmd_revoke(
         );
     } else {
         println!(
-            "=== 防撤回对照 {}（本地日志 {} 条 / 服务器最近 {} 条）===",
+            "=== anti-revoke {} (local log {} / server latest {}) ===",
             spec,
             log.len(),
             msgs.len()
         );
         println!(
-            "对照窗口：real_id >= {}（窗口外的日志条目不判，无法区分撤回与老化）；本次自愈补写 {} 条",
+            "window: real_id >= {} (entries outside the window are not judged; a revoke cannot be told from aging out); healed {} this run",
             window_floor, healed
         );
         if revoked.is_empty() && edited.is_empty() {
-            println!("无撤回、无编辑（对照范围内）");
+            println!("no revokes, no edits (inside the compared window)");
         }
         if !revoked.is_empty() {
-            println!("已撤回 {} 条（内容来自本地缓存，服务器已不可见）：", revoked.len());
+            println!("revoked {} (text is from the local cache; the server no longer has it):", revoked.len());
             for e in &revoked {
                 let edited_note = if e.versions > 1 {
-                    format!("，曾改过 {} 次", e.versions - 1)
+                    format!(", edited {} time(s) before", e.versions - 1)
                 } else {
                     String::new()
                 };
@@ -783,14 +784,14 @@ pub fn cmd_revoke(
             }
         }
         if !edited.is_empty() {
-            println!("已编辑 {} 条（原文来自本地缓存）：", edited.len());
+            println!("edited {} (original text is from the local cache):", edited.len());
             for (e, cur) in &edited {
                 println!("  [{}] from:{}", e.real_id, human_from_id(&names, e.from_id));
-                println!("    原文: {}", e.text.replace('\n', " / "));
-                println!("    现文: {}", cur.text.replace('\n', " / "));
+                println!("    original: {}", e.text.replace('\n', " / "));
+                println!("    current: {}", cur.text.replace('\n', " / "));
             }
         }
-        println!("（边界：日志里没有的消息撤回后无法恢复 —— 服务器不留内容）");
+        println!("(limit: a message that was never logged cannot be recovered after revoke — the server keeps no body)");
     }
     Ok(())
 }

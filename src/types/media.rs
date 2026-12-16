@@ -4,7 +4,7 @@ use crate::tl::TLReader;
 use super::*;
 
 pub fn find_message_media(raw: &[u8], want_real_id: u32) -> Result<Option<Vec<u8>>, String> {
-    // 先按构造器切出每条 message 记录（兼容 0x81FF9C4A 与 0x44F9B43D）
+    // Split each message record by constructor (accepts 0x81FF9C4A and 0x44F9B43D)
     let ctor_b1 = C_MESSAGE.to_le_bytes();
     let ctor_b2 = C_MESSAGE_V2.to_le_bytes();
     let mut starts = Vec::new();
@@ -61,10 +61,10 @@ pub fn find_message_media(raw: &[u8], want_real_id: u32) -> Result<Option<Vec<u8
             continue;
         }
         if (flags & 0x200) == 0 {
-            return Ok(None); // flags 说没媒体
+            return Ok(None); // flags say there is no media
         }
-        // flags.1 不够，还要看紧跟的构造器是否真的是 messageMedia*
-        // （尾部固定占位 0x4F2B9479 会骗过单纯看 flag 的判断）
+        // flags.1 is not enough; the following constructor must actually be messageMedia*
+        // (the fixed tail sentinel 0x4F2B9479 fools a flag-only check)
         match r.peek_uint() {
             Some(c) if is_known_media_ctor(c) => {}
             _ => return Ok(None),
@@ -78,12 +78,12 @@ pub fn find_message_media(raw: &[u8], want_real_id: u32) -> Result<Option<Vec<u8
     Ok(None)
 }
 
-/// 从一段 messages 容器响应里抽出**所有** photoSize.location 的原始字节（各 32 字节）。
-/// 用于 download-self 自测：把每个 size 都试一遍。
+/// Extract the raw bytes of every photoSize.location from a messages container (32 bytes each).
+/// Used by the download-self self-test: try every size.
 pub fn extract_all_photo_locations(raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     let mut out = Vec::new();
 
-    // 找每个 photo#9288DD29，按结构顺序走到它的 sizes
+    // Find each photo#9288DD29 and walk its structure to sizes
     let mut pos = 0usize;
     while pos + 4 <= raw.len() {
         if u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) != 0x9288DD29 {
@@ -122,13 +122,13 @@ pub fn extract_all_photo_locations(raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
             let loc_start = r.pos;
             let lctor = match r.ctor() { Ok(c) => c, Err(_) => break };
             if lctor == C_FILE_LOCATION {
-                // 标准 fileLocation#53D69076: dc_id:int | volume_id:long | local_id:int | secret:long
+                // Standard fileLocation#53D69076: dc_id:int | volume_id:long | local_id:int | secret:long
                 if r.int().is_err() { break; }
                 if r.ulong().is_err() { break; }
                 if r.int().is_err() { break; }
                 if r.ulong().is_err() { break; }
             } else if lctor == C_PHOTO_SIZE_LOCATION {
-                // 旧版 Potato 自定义 0x44071204: f1 / f2 / date / v1(long) / v2(long)
+                // Legacy Potato custom 0x44071204: f1 / f2 / date / v1(long) / v2(long)
                 if r.int().is_err() { break; }
                 if r.int().is_err() { break; }
                 if r.uint().is_err() { break; }
@@ -150,16 +150,16 @@ pub fn extract_all_photo_locations(raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     Ok(out)
 }
 
-// ---- photoSize 内嵌的 location 对象 ----
+// ---- location object embedded in photoSize ----
 pub const C_PHOTO_SIZE: u32 = 0x77BFB61B;
 pub const C_PHOTO_SIZE_EMPTY: u32 = 0x0E17E23C;
 pub const C_PHOTO_CACHED_SIZE: u32 = 0xE9A734FA;
-/// 标准 Telegram fileLocation#53D69076：{ dc_id:int, volume_id:long, local_id:int, secret:long }（2026-11-28 起服务端返回此结构）。
+/// Standard Telegram fileLocation#53D69076: { dc_id:int, volume_id:long, local_id:int, secret:long } (server returns this layout since 2026-11-28).
 pub const C_FILE_LOCATION: u32 = 0x53D69076;
-/// 旧版 Potato 自定义 photoSize.location 构造器：{ f1:int, f2:int, date:int, v1:long, v2:long }。
+/// Legacy Potato custom photoSize.location constructor: { f1:int, f2:int, date:int, v1:long, v2:long }.
 pub const C_PHOTO_SIZE_LOCATION: u32 = 0x44071204;
 
-/// 从 messageMediaPhoto#B5223B0F 字节解出最大尺寸的 (width, height, size_bytes)。
+/// From messageMediaPhoto#B5223B0F bytes, decode the largest size as (width, height, size_bytes).
 pub fn photo_meta(media: &[u8]) -> Option<(u32, u32, u32)> {
     if media.len() < 44 {
         return None;
@@ -245,10 +245,10 @@ pub fn is_known_media_ctor(c: u32) -> bool {
     )
 }
 
-/// 解析消息里的媒体类型，返回人类可读的占位符。
+/// Parse the media type in a message and return a human-readable placeholder.
 /// `message#81FF9C4A`: ... date:int | text:string | [flags.2: media]
-/// 扫描 media 字节里的 `documentAttributeFilename#15590068`，读出随后的 TL string。
-/// （document 的 thumb 结构不固定，无法顺序解析到 attributes，所以用扫描。）
+/// Scan media bytes for `documentAttributeFilename#15590068` and read the following TL string.
+/// (A document thumb layout is not fixed, so attributes cannot be walked in order; scan instead.)
 pub fn scan_document_filename(media: &[u8]) -> Option<String> {
     let pat = [0x68u8, 0x00, 0x59, 0x15]; // 0x15590068 little-endian
     let mut i = 0usize;
@@ -282,14 +282,14 @@ pub fn scan_document_filename(media: &[u8]) -> Option<String> {
     None
 }
 
-/// 从 media 字节解出文件元信息：(mime, size, filename)。
-/// document 布局（与 download 一致）：[media ctor][flags][内层 document ctor][id:long][ah:long][date:int][mime:string][size:int]...
+/// Decode file metadata from media bytes: (mime, size, filename).
+/// Document layout (same as download): [media ctor][flags][inner document ctor][id:long][ah:long][date:int][mime:string][size:int]...
 pub fn document_meta(media: &[u8]) -> Option<(String, i64, Option<String>)> {
     if media.len() < 24 {
         return None;
     }
     let mut r = TLReader::new(&media[8..]);
-    r.ctor().ok()?; // 内层 document ctor
+    r.ctor().ok()?; // inner document ctor
     r.ulong().ok()?; // id
     r.ulong().ok()?; // access_hash
     r.uint().ok()?; // date
@@ -298,7 +298,7 @@ pub fn document_meta(media: &[u8]) -> Option<(String, i64, Option<String>)> {
     Some((mime, size, scan_document_filename(media)))
 }
 
-/// 人类可读大小：1.2 MB / 345 KB / 12 B。
+/// Human-readable size: 1.2 MB / 345 KB / 12 B.
 pub fn human_size(n: i64) -> String {
     if n <= 0 {
         return String::new();
@@ -320,18 +320,18 @@ pub fn human_size(n: i64) -> String {
 
 pub fn media_placeholder(ctor: u32) -> &'static str {
     match ctor {
-        C_MEDIA_PHOTO => "[图片]",
-        C_MEDIA_DOCUMENT => "[文件]",
-        C_MEDIA_WEBPAGE => "[链接预览]",
-        C_MEDIA_GEO => "[位置]",
-        C_MEDIA_GEO_LIVE => "[实时位置]",
-        C_MEDIA_CONTACT => "[联系人]",
-        C_MEDIA_VENUE => "[地点]",
-        C_MEDIA_DICE => "[动画表情]",
-        C_MEDIA_GAME => "[小游戏]",
-        C_MEDIA_INVOICE => "[账单]",
-        C_MEDIA_UNSUPPORTED => "[不支持的内容]",
+        C_MEDIA_PHOTO => "[photo]",
+        C_MEDIA_DOCUMENT => "[file]",
+        C_MEDIA_WEBPAGE => "[link preview]",
+        C_MEDIA_GEO => "[location]",
+        C_MEDIA_GEO_LIVE => "[live location]",
+        C_MEDIA_CONTACT => "[contact]",
+        C_MEDIA_VENUE => "[venue]",
+        C_MEDIA_DICE => "[animated emoji]",
+        C_MEDIA_GAME => "[game]",
+        C_MEDIA_INVOICE => "[invoice]",
+        C_MEDIA_UNSUPPORTED => "[unsupported]",
         C_MEDIA_EMPTY => "",
-        _ => "[媒体]",
+        _ => "[media]",
     }
 }

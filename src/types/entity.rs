@@ -34,7 +34,7 @@ pub fn parse_container_entities(raw: &[u8]) -> Vec<EntityName> {
     out
 }
 
-/// 从任意容器响应扫描所有合法 user（兼容 0x2E13F4C3 与 0xBCB626C1），供 members 等仅需 (id, name) 的命令复用。
+/// Scan every valid user in any container response (accepts 0x2E13F4C3 and 0xBCB626C1), for commands such as members that only need (id, name).
 pub fn parse_users_from_raw(raw: &[u8]) -> Vec<(u32, String)> {
     let pat_std = C_USER.to_le_bytes();
     let pat_old = C_USER_POTATO.to_le_bytes();
@@ -67,7 +67,7 @@ fn read_opt_tl_string(r: &mut TLReader, present: bool, strict_utf8: bool) -> Opt
     }
 }
 
-/// 解析 user#2E13F4C3 / user#BCB626C1 / userEmpty#200250BA 共享核心。
+/// Shared core for user#2E13F4C3 / user#BCB626C1 / userEmpty#200250BA.
 fn read_user_entity_inner(
     r: &mut TLReader,
     strict: bool,
@@ -123,7 +123,7 @@ fn read_user_entity_inner(
     None
 }
 
-/// read_user_entity 的严格版：名字必须是合法 UTF-8 且非空（防扫描误报）。
+/// Strict read_user_entity: the name must be valid non-empty UTF-8 (guards against scan false positives).
 pub(super) fn read_user_entity_strict(r: &mut TLReader) -> Option<EntityName> {
     let e = read_user_entity_inner(r, true, false)?;
     if e.access_hash == 0 {
@@ -132,7 +132,7 @@ pub(super) fn read_user_entity_strict(r: &mut TLReader) -> Option<EntityName> {
     Some(e)
 }
 
-/// read_chat_entity 的严格版。
+/// Strict read_chat_entity.
 pub(super) fn read_chat_entity_strict(r: &mut TLReader) -> Option<EntityName> {
     let c = r.ctor().ok()?;
     let ptype = if c == C_CHANNEL { "channel" } else if c == C_CHAT { "chat" } else { return None; };
@@ -147,9 +147,9 @@ pub(super) fn read_chat_entity_strict(r: &mut TLReader) -> Option<EntityName> {
     Some(EntityName { ptype, id, access_hash, name: title.trim().to_string() })
 }
 
-/// 从媒体记录里提取 caption：找到第一个尾占位 0x4F2B9479，
-/// 取它前面紧贴的 TL string（跳过 ≤3 字节对齐 padding，支持 1/4 字节长度前缀）。
-/// 内容必须正好填满到占位前、且是合法 UTF-8，否则返回 None（宁缺勿错）。
+/// Extract a caption from a media record: find the first tail sentinel 0x4F2B9479,
+/// then take the TL string packed against it (skip ≤3 bytes of alignment padding; 1- or 4-byte length prefix).
+/// The content must fill exactly up to the sentinel and be valid UTF-8, otherwise return None (miss rather than misread).
 
 pub struct ResolvedContact {
     pub name: String,
@@ -216,7 +216,7 @@ pub fn parse_contacts_found(raw: &[u8]) -> Result<Vec<ResolvedContact>, String> 
     Ok(out)
 }
 
-/// 单个 chat/channel/user 的名字条目
+/// Name entry for one chat, channel, or user
 #[derive(Debug, Clone)]
 pub struct EntityName {
     pub ptype: &'static str,
@@ -225,18 +225,18 @@ pub struct EntityName {
     pub name: String,
 }
 
-/// 顺序精确解析 `messages.dialogs#B1636607`：
+/// Sequentially parse `messages.dialogs#B1636607`:
 ///   dialogs:vector<Dialog> | messages:vector<Message> | chats:vector<Chat> | users:vector<User>
 ///
-/// 字节级验证（2026-11-13，limit=6 真实响应 13676 字节）：
-///   0x0000 messages.dialogs / 0x0004 vector(34) / 0x000c 第一个 dialog
+/// Byte-level check (2026-11-13, limit=6, real response of 13676 bytes):
+///   0x0000 messages.dialogs / 0x0004 vector(34) / 0x000c first dialog
 ///   0x0768 messages vector(34) / 0x2944 chats vector(26) / 0x3554 users vector(0)
 ///
-/// 以前用「扫构造器」的暴力法，会误把消息体里的字节当成 chat 起点，
-/// 所以实体表必须靠 count 顺序推进，不能扫。
-/// 兜底版 dialogs 解析：不要求容器是 messages.dialogs。
-/// 用于 messages.peerDialogs#3371C354（getPinnedDialogs 的响应）等布局相近的容器：
-/// 直接扫 dialog#D58A08C6 构造器逐个解析 + 扫实体表。
+/// Brute-force constructor scanning used to treat bytes inside a message body as a chat start,
+/// so the entity tables must advance by count, not by scanning.
+/// Fallback dialogs parser: the container does not have to be messages.dialogs.
+/// Used for similarly laid-out containers such as messages.peerDialogs#3371C354 (the getPinnedDialogs response):
+/// scan dialog#D58A08C6 constructors one by one, then scan the entity tables.
 
 pub(super) fn scan_entity_starts(raw: &[u8], from: usize, want: usize, chats: bool) -> Vec<usize> {
     let mut out = Vec::new();
@@ -261,15 +261,15 @@ pub(super) fn scan_entity_starts(raw: &[u8], from: usize, want: usize, chats: bo
     out
 }
 
-/// `channel#450B7115` / `chat#B7E37196`。
+/// `channel#450B7115` / `chat#B7E37196`.
 ///
-/// **前 5 个字段定长且已验证**（2026-11-13，chats vector @0x2944）：
+/// The first 5 fields are fixed-length and verified (2026-11-13, chats vector @0x2944):
 ///   ctor(4) | flags:int(4) | id:int(4) | access_hash:long(8) | title:string
-///   例：ctor=0x450B7115 flags=0x22500 id=20000001
-///       access_hash=0x1122334455667788 title="Demo Group" ✅
+///   Example: ctor=0x450B7115 flags=0x22500 id=20000001
+///       access_hash=0x1122334455667788 title="Demo Group"
 ///
-/// title 之后还有 photo / date / username / restriction_reason 等**变长尾部**，
-/// 这里只取到 title 为止，尾部由调用方用「扫描下一个实体构造器」的方式跨过。
+/// After title there is a variable-length tail (photo / date / username / restriction_reason, ...).
+/// Read only through title; the caller skips the tail by scanning for the next entity constructor.
 pub(super) fn read_chat_entity(r: &mut TLReader) -> Option<EntityName> {
     let pos0 = r.pos;
     let c = r.ctor().ok()?;
@@ -292,7 +292,7 @@ pub(super) fn read_chat_entity(r: &mut TLReader) -> Option<EntityName> {
     Some(EntityName { ptype, id, access_hash, name: name.trim().to_string() })
 }
 
-/// 兼容 `user#2E13F4C3`（新版标准布局）与 `user#BCB626C1`（旧版含 `f_04`）。
+/// Accepts `user#2E13F4C3` (current standard layout) and `user#BCB626C1` (legacy, includes `f_04`).
 pub(super) fn read_user_entity(r: &mut TLReader) -> Option<EntityName> {
     read_user_entity_inner(r, false, true)
 }
