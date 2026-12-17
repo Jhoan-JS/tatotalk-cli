@@ -48,7 +48,7 @@ Inside `MEM_PRIVATE` + `PAGE_READWRITE` pages it looks for a 256-byte key block 
 1. The 8 bytes immediately before or after that block equal `SHA1(cand)[12:20]` (the `auth_key_id`).
 2. Shannon entropy of the 256 bytes is at least 7.2 (this drops zero pages and low-entropy padding).
 
-Write the chosen 256 bytes to `$TATOTALK_HOME/authkey.bin` (Windows default `%APPDATA%\tatotalk-cli\authkey.bin`; Linux/macOS default `~/.local/share/tatotalk-cli/authkey.bin`). The process often holds several candidates; use `--index`, `--key-id`, or `--save-all` when the first one is wrong. Copy the same file to another OS if needed — the desktop client can be closed afterward. Everything after that is a plain socket. The GUI does not need a restart or an injection.
+Write the chosen 256 bytes to `$TATOTALK_HOME/authkey.bin` (Windows default `%APPDATA%\tatotalk-cli\authkey.bin`; Linux/macOS default `~/.local/share/tatotalk-cli/authkey.bin`). The process often holds several candidates; `--save` probes until one handshakes, or use `--index` / `--key-id` / `--no-probe` / `--save-all`. Copy the same file to another OS if needed — the desktop client can be closed afterward. Everything after that is a plain socket. The GUI does not need a restart or an injection.
 
 ### 4.2 `server_salt` and the transport
 
