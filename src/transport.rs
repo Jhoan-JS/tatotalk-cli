@@ -280,7 +280,9 @@ impl PotatoConnection {
         if dbg {
             eprintln!("[endpoint] new_at entered, probing endpoints");
         }
-        let netstat_out = {
+        // Explicit Option<String>: on non-Windows the branch is only `None`, so rustc
+        // cannot infer T without a type annotation.
+        let netstat_out: Option<String> = {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -1022,7 +1024,11 @@ fn authkey_candidate_paths() -> Vec<std::path::PathBuf> {
 fn load_or_extract_auth_key() -> Result<[u8; 256], String> {
     let paths = authkey_candidate_paths();
     if paths.is_empty() {
-        return Err("cannot locate the data directory; set the TATOTALK_HOME environment variable and make sure authkey.bin exists.".to_string());
+        return Err(
+            "cannot locate the data directory; set TATOTALK_HOME to a folder that contains authkey.bin \
+             (Linux/macOS default: ~/.local/share/tatotalk-cli)."
+                .to_string(),
+        );
     }
     for path in &paths {
         if let Ok(bytes) = fs::read(path) {
@@ -1037,9 +1043,14 @@ fn load_or_extract_auth_key() -> Result<[u8; 256], String> {
         .iter()
         .map(|p| p.display().to_string())
         .collect::<Vec<_>>()
-        .join(", ");
+        .join("; ");
     Err(format!(
-        "cached AuthKey not found (checked: {}; each file must be exactly 256 bytes). Log in once with the Tato Talk / Potato Desktop client, then run python scripts/extract-authkey.py --save to extract the key.",
+        "cached AuthKey not found (checked: {}; each file must be exactly 256 bytes). \
+         On Windows: sign in to Tato Talk / Potato Desktop, then run \
+         `python scripts/extract-authkey.py --save`. \
+         On Linux/macOS: copy that authkey.bin into the data directory above \
+         (mkdir -p ~/.local/share/tatotalk-cli && cp authkey.bin there). \
+         The Windows machine does not need to stay on after the file is copied.",
         listed
     ))
 }

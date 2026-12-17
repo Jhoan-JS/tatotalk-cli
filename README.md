@@ -55,7 +55,18 @@ The compiled binary is at `target/release/tatotalk` (`target\release\tatotalk.ex
 
 ### 2. Extract AuthKey (One-Time Setup)
 
-`tatotalk` reuses the 256-byte MTProto `AuthKey` from an active desktop login session without storing your password or kicking the desktop client:
+`tatotalk` reuses the 256-byte MTProto `AuthKey` from an active desktop login session without storing your password or kicking the desktop client. Extraction reads process memory on **Windows** (`Tatotalk.exe` / `Potato.exe`); afterward you can copy the same `authkey.bin` to Linux or macOS. The Windows machine does **not** need to stay on or online — the CLI talks to the DC with the key file alone.
+
+#### Where the CLI looks for `authkey.bin`
+
+| Priority | Path |
+| :--- | :--- |
+| 1 | `$TATOTALK_HOME/authkey.bin` (or `$POTATO_CLI_HOME/authkey.bin`) |
+| 2 (Windows) | `%APPDATA%\tatotalk-cli\authkey.bin` |
+| 2 (Linux/macOS) | `$XDG_DATA_HOME/tatotalk-cli/authkey.bin`, else `~/.local/share/tatotalk-cli/authkey.bin` |
+| 3 (Windows only) | `%LOCALAPPDATA%\tatotalk-lab\authkey.bin` (legacy debug fallback) |
+
+#### Extract on Windows
 
 1. Sign in to **Tato Talk** (`Tatotalk.exe`) or **Potato Desktop** (`Potato.exe`).
 2. Run a read-only dry run first (lists candidates by `key_id`, never prints the key):
@@ -70,7 +81,29 @@ The compiled binary is at `target/release/tatotalk` (`target\release\tatotalk.ex
    python scripts/extract-authkey.py --save --no-probe
    python scripts/extract-authkey.py --save-all
    ```
-   Probe needs network and a `tatotalk` binary (`PATH`, `TATOTALK_BIN`, `--tatotalk`, or `target/release`). `--index` / `--key-id` override without probing. `--no-probe` keeps the offline pick (cached key if still listed, else first). Default path: `%APPDATA%\tatotalk-cli\authkey.bin` on Windows, or `$TATOTALK_HOME/authkey.bin`. Owner-only ACLs are applied on Windows. See [docs/04-pitfalls.md](docs/04-pitfalls.md) §7 for how each failure mode maps to the wrong key or DC.
+Probe needs network and a `tatotalk` binary (`PATH`, `TATOTALK_BIN`, `--tatotalk`, or `target/release`). `--index` / `--key-id` override without probing. `--no-probe` keeps the offline pick (cached key if still listed, else first). Default write path on Windows: `%APPDATA%\tatotalk-cli\authkey.bin` (owner-only ACLs via `icacls`). See [docs/04-pitfalls.md](docs/04-pitfalls.md) §7 for how each failure mode maps to the wrong key or DC.
+
+#### Use the same key on Linux / macOS
+
+Copy the 256-byte file from Windows into the Unix data directory (create the folder if needed):
+
+```bash
+mkdir -p ~/.local/share/tatotalk-cli
+# Example: copy from a USB stick, scp, or shared folder
+cp /path/to/authkey.bin ~/.local/share/tatotalk-cli/authkey.bin
+chmod 700 ~/.local/share/tatotalk-cli
+chmod 600 ~/.local/share/tatotalk-cli/authkey.bin
+```
+
+Or point anywhere you prefer:
+
+```bash
+export TATOTALK_HOME=/path/to/your/tatotalk-data
+# place authkey.bin inside that directory
+```
+
+If `$XDG_DATA_HOME` is set, use `$XDG_DATA_HOME/tatotalk-cli/authkey.bin` instead of `~/.local/share/...`.
+
 
 ### 3. Verify Connection
 
@@ -109,7 +142,7 @@ $env:TATOTALK_DEBUG = "1"
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `TATOTALK_HOME` | Windows: `%APPDATA%\tatotalk-cli`<br>Unix: `~/.local/share/tatotalk-cli` | Directory for `authkey.bin`, `msglog/`, `events.jsonl`, `daemon-rpc.json` |
+| `TATOTALK_HOME` | Windows: `%APPDATA%\tatotalk-cli`<br>Unix: `$XDG_DATA_HOME/tatotalk-cli` or `~/.local/share/tatotalk-cli` | Directory for `authkey.bin`, `msglog/`, `events.jsonl`, `daemon-rpc.json` |
 | `TATOTALK_PROXY` | None (direct) | Default SOCKS5 proxy (`host:port`); overridden by `--proxy` |
 | `TATOTALK_DOWNLOAD_DIR` | `./downloads` | Default base directory for `download` and `save` |
 | `TATOTALK_EXPECT_KEY_ID` | None | Optional 64-bit hex `auth_key_id` guard |

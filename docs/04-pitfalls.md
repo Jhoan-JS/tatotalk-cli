@@ -137,7 +137,16 @@ python scripts/extract-authkey.py --save-all
 
 With more than one candidate, `--save` probes each with a short MTProto connect through the `tatotalk` CLI (`status` in a temp `$TATOTALK_HOME`) and writes the first key that handshakes. That needs network reachability to a DC and a built `tatotalk` binary. `--index` (1-based) and `--key-id` (`0x...`, bare hex, or decimal) still override without probing. `--no-probe` keeps the offline pick (cached key if still listed, else first) when you cannot reach the DC. `--save-all` writes `authkey-<key_id>.bin` beside the main file and sets the main file from the same probe/override rules unless `--save` also runs.
 
-The file `--save` writes is the one the CLI reads: `$TATOTALK_HOME/authkey.bin`, or `%APPDATA%\tatotalk-cli\authkey.bin` on Windows. If that file is missing, the CLI also accepts `%LOCALAPPDATA%\tatotalk-lab\authkey.bin`.
+The file `--save` writes is the one the CLI reads:
+
+| Platform | Default path |
+| :--- | :--- |
+| Override | `$TATOTALK_HOME/authkey.bin` (or `$POTATO_CLI_HOME`) |
+| Windows | `%APPDATA%\tatotalk-cli\authkey.bin` |
+| Linux / macOS | `$XDG_DATA_HOME/tatotalk-cli/authkey.bin`, else `~/.local/share/tatotalk-cli/authkey.bin` |
+| Windows fallback | `%LOCALAPPDATA%\tatotalk-lab\authkey.bin` (only if the primary file is missing) |
+
+Extraction needs a logged-in Windows desktop client. After that, copy `authkey.bin` to the Linux/macOS path above (`mkdir -p` the folder, then `chmod 600` the file). The Windows machine can be powered off; the CLI only needs the key file and network access to a DC.
 
 Set `TATOTALK_DEBUG=1` to trace the attempt. The lines are `[connect]`, `[auth]`, `[obfuscated2]`, `[handshake]` (each ping, and `PONG` / `NEW_SESSION_CREATED` / `BAD_SERVER_SALT` / `BAD_MSG_NOTIFICATION`), `[send_raw]`, and `[recv_raw]` (first byte, frame length, and a `-404` when the raw prefix is `0x6C`).
 
