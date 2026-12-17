@@ -16,7 +16,7 @@ tatotalk [global options] <subcommand> [args...]
   - `--dc <host:port>`: DC endpoint to connect to (used when a file lives on another DC).
   - `--tz <±HH:MM>`: display time zone. Default `+08:00` (for example `--tz +00:00`, `--tz -05:00`).
 - **State directory:** set with `TATOTALK_HOME` (or `POTATO_CLI_HOME`). If unset, Windows uses `%APPDATA%\tatotalk-cli` and Unix uses `$XDG_DATA_HOME/tatotalk-cli` or `~/.local/share/tatotalk-cli`.
-- **AuthKey setup:** log in with the Tato Talk or Potato Desktop client first. `python scripts/extract-authkey.py` lists candidates and does not write anything. Save one with `--save`, `--save --index N` (1-based), or `--save --key-id 0x...`. `--save-all` writes every candidate. The desktop process often holds several keys; a `-404` or `401 SESSION_REVOKED` means try the next one, on that key's DC. See [04 · Pitfalls §7](04-pitfalls.md).
+- **AuthKey setup:** log in with the Tato Talk or Potato Desktop client first. `python scripts/extract-authkey.py` lists candidates and does not write anything. `--save` probes each candidate with a short MTProto handshake (needs network + `tatotalk`) and writes the working key; override with `--index N` (1-based) or `--key-id 0x...`, or use `--no-probe` for the offline pick. `--save-all` writes every candidate. See [04 · Pitfalls §7](04-pitfalls.md).
 - **Debug:** `TATOTALK_DEBUG=1` prints TCP connect, obfuscated2, handshake ping/pong, and frame reads on stderr. `TATOTALK_EXPECT_KEY_ID` aborts when the loaded key id does not match.
 
 ---

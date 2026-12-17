@@ -62,14 +62,15 @@ The compiled binary is at `target/release/tatotalk` (`target\release\tatotalk.ex
    ```bash
    python scripts/extract-authkey.py
    ```
-3. Save a candidate. The desktop process often holds several keys; a `-404` or `401 SESSION_REVOKED` means try the next one:
+3. Save a candidate. With several heap keys (common after an account switch), `--save` probes each via a short `tatotalk` MTProto handshake and writes the first that connects:
    ```bash
    python scripts/extract-authkey.py --save
    python scripts/extract-authkey.py --save --index 2
    python scripts/extract-authkey.py --save --key-id 0x0123456789ABCDEF
+   python scripts/extract-authkey.py --save --no-probe
    python scripts/extract-authkey.py --save-all
    ```
-   Default path: `%APPDATA%\tatotalk-cli\authkey.bin` on Windows, or `$TATOTALK_HOME/authkey.bin`. Owner-only ACLs are applied on Windows. See [docs/04-pitfalls.md](docs/04-pitfalls.md) §7 for how each failure mode maps to the wrong key or DC.
+   Probe needs network and a `tatotalk` binary (`PATH`, `TATOTALK_BIN`, `--tatotalk`, or `target/release`). `--index` / `--key-id` override without probing. `--no-probe` keeps the offline pick (cached key if still listed, else first). Default path: `%APPDATA%\tatotalk-cli\authkey.bin` on Windows, or `$TATOTALK_HOME/authkey.bin`. Owner-only ACLs are applied on Windows. See [docs/04-pitfalls.md](docs/04-pitfalls.md) §7 for how each failure mode maps to the wrong key or DC.
 
 ### 3. Verify Connection
 

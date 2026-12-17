@@ -124,16 +124,18 @@ TCP is ESTABLISHED, but `sock.recv()` returns nothing until the 30s timeout. Cha
 | Unencrypted `-404` (raw bytes `6C FE FF FF`) | The server rejected the AuthKey or the session framing. The key is per DC: a valid key on the wrong endpoint still fails. |
 | `401 SESSION_REVOKED` | The key checks out cryptographically, but that user authorization was revoked. Another candidate from the same process can still be the live session. |
 
-`scripts/extract-authkey.py` lists every self-consistent candidate (SHA-1 key id sitting next to the 256 bytes, entropy at least 7.2) and never prints the key itself.
+`scripts/extract-authkey.py` lists every self-consistent candidate (SHA-1 key id sitting next to the 256 bytes, entropy at least 7.2) and never prints the key itself. After an account switch the stale key often remains on the heap as `[1]`; saving it yields `-404` until you pick the live one.
 
 ```bash
 python scripts/extract-authkey.py
+python scripts/extract-authkey.py --save
 python scripts/extract-authkey.py --save --index 2
 python scripts/extract-authkey.py --save --key-id 0x0123456789ABCDEF
+python scripts/extract-authkey.py --save --no-probe
 python scripts/extract-authkey.py --save-all
 ```
 
-`--index` is 1-based in the printed list. `--key-id` accepts `0x...`, bare hex, or a decimal integer. `--save-all` writes `authkey-<key_id>.bin` beside the main file. Passing any of those three skips the cached key, so the scan does not stop at the key already on disk.
+With more than one candidate, `--save` probes each with a short MTProto connect through the `tatotalk` CLI (`status` in a temp `$TATOTALK_HOME`) and writes the first key that handshakes. That needs network reachability to a DC and a built `tatotalk` binary. `--index` (1-based) and `--key-id` (`0x...`, bare hex, or decimal) still override without probing. `--no-probe` keeps the offline pick (cached key if still listed, else first) when you cannot reach the DC. `--save-all` writes `authkey-<key_id>.bin` beside the main file and sets the main file from the same probe/override rules unless `--save` also runs.
 
 The file `--save` writes is the one the CLI reads: `$TATOTALK_HOME/authkey.bin`, or `%APPDATA%\tatotalk-cli\authkey.bin` on Windows. If that file is missing, the CLI also accepts `%LOCALAPPDATA%\tatotalk-lab\authkey.bin`.
 
